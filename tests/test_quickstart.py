@@ -82,3 +82,11 @@ def test_help_button_offers_quickstart_and_full_tutorial():
     source = "\n".join(ast.unparse(n) for n in cls.body if isinstance(n, ast.FunctionDef))
     assert "self._help_btn.setMenu(help_menu)" in source
     assert "'新手上手（视频教程）'" in source and "'完整在线教程'" in source
+
+
+def test_quickstart_and_welcome_mention_tdx_import():
+    import kh_first_run
+    import inspect
+    download_step = dict(kh_quickstart.QUICKSTART_STEPS)["下载数据"]
+    assert "tdx数据导入" in download_step
+    assert "tdx数据导入" in inspect.getsource(kh_first_run.FirstRunDialog._build_ui)

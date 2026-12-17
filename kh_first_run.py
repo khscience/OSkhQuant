@@ -110,7 +110,9 @@ class FirstRunDialog(QDialog):
         intro = QLabel(
             "开源版只读本地 DuckDB 数据进行回测，不需要安装 QMT。\n"
             "日线和 5 分钟线可以用 BaoStock 免费下载（不用注册账号）；"
-            "1 分钟线用 Tushare 下载，需要开通 stk_mins 权限；Tick 需自行导入。"
+            "1 分钟线用 Tushare 下载，需要开通 stk_mins 权限；Tick 需自行导入。\n"
+            "电脑上装了通达信并已登录的，也可以在数据管理里点「tdx数据导入」，"
+            "从通达信客户端导入日线、1 分钟线和 5 分钟线。"
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
