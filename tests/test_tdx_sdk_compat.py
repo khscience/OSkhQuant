@@ -171,3 +171,18 @@ def test_only_client_mode_is_available():
     for name in ("cloud", "pytdx"):
         with pytest.raises(TdxError, match="INVALID_REQUEST"):
             validate_mode(name)
+
+
+def test_empty_client_dir_asks_to_start_client():
+    """沙盒验收：没装/没开通达信、目录也没填时，提示先启动客户端，而不是“目录无效”。"""
+    import struct
+    import sys
+    import pytest
+    from duckdb_storage import tdx_common
+    if sys.platform != "win32" or struct.calcsize("P") != 8:
+        pytest.skip("只在 Windows 64 位检查")
+    with pytest.raises(tdx_common.TdxError) as exc:
+        tdx_common.client_environment("")
+    assert exc.value.code == "TDX_CLIENT_NOT_FOUND"
+    text = tdx_common.friendly_error(exc.value.code, str(exc.value))
+    assert "请先启动并登录通达信客户端" in text and "目录无效" not in text

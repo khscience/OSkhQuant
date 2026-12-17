@@ -84,7 +84,7 @@ def client_environment(root):
     if sys.platform != "win32" or struct.calcsize("P") != 8:
         raise TdxError("TDX_UNSUPPORTED_PLATFORM", "tqcenter 需要 Windows 64 位 Python")
     if not str(root or "").strip():
-        raise TdxError("TDX_CLIENT_PATH_INVALID", "请先启动并登录通达信客户端，或在导入窗口里填写通达信安装目录")
+        raise TdxError("TDX_CLIENT_NOT_FOUND", "没有找到通达信客户端：请先启动并登录通达信客户端，或在导入窗口里填写通达信安装目录")
     root = Path(root).expanduser().resolve()
     sdk = root / "PYPlugins" / "user" / "tqcenter.py"
     dll = root / "PYPlugins" / "TPythClient.dll"
@@ -181,6 +181,7 @@ def client_preflight(root):
 
 # 错误码 → 给用户看的说明（数据管理器导入窗口使用；CLI 仍输出原始错误码与信息）。
 FRIENDLY_ERRORS = {
+    "TDX_CLIENT_NOT_FOUND": "没有找到通达信客户端：请先启动并登录通达信客户端（软件会自动识别安装目录），或在“客户端目录”里填写通达信安装目录。",
     "TDX_CLIENT_PATH_INVALID": "客户端目录无效：找不到 PYPlugins\\user\\tqcenter.py 或 TPythClient.dll。请选择支持 TQ 策略的tdx安装目录。",
     "TDX_CLIENT_NOT_RUNNING": "tdx客户端未启动：请先打开客户端并登录，再测试连接或开始导入。",
     "TDX_UNSUPPORTED_PLATFORM": "tdx客户端模式只支持 Windows 64 位。",
