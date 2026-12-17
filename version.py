@@ -1,8 +1,8 @@
 # version.py
 
 VERSION_INFO = {
-    "version": "2.2.0",          # 当前版本号（开源版，V2.x 系列）
-    "build_date": "2026-10-14",  # 构建日期
+    "version": "2.3.0",          # 当前版本号（开源版，V2.x 系列）
+    "build_date": "2026-12-17",  # 构建日期
     "channel": "stable",         # 更新通道
     "app_name": "看海量化回测平台（开源版）" # 应用名称
 }

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/khscience/OSkhQuant/releases/latest"><img src="https://img.shields.io/badge/%E7%89%88%E6%9C%AC-2.2.0-2F80ED?style=flat-square" alt="版本"></a>
+  <a href="https://github.com/khscience/OSkhQuant/releases/latest"><img src="https://img.shields.io/badge/%E7%89%88%E6%9C%AC-2.3.0-2F80ED?style=flat-square" alt="版本"></a>
   <img src="https://img.shields.io/badge/%E7%B3%BB%E7%BB%9F-Windows%2010%2F11-0078D6?style=flat-square&logo=windows" alt="系统">
   <img src="https://img.shields.io/badge/Python-3.11-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python">
   <a href="LICENSE"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-CC%20BY--NC%204.0-6C757D?style=flat-square" alt="许可"></a>
@@ -44,7 +44,7 @@
 
 个人想验证一个 A 股交易想法，往往还没开始写逻辑，光在找免费数据、申请券商 QMT 权限、搭回测框架、算手续费和回撤上就耗光了精力。
 
-**看海量化开源版 2.2** 把这些琐事都打包好了。它是一个装在 Windows 上的独立桌面软件，这次 2.2 大版本升级彻底去掉了对 QMT / miniQMT 的依赖，装好就能直接拉数据跑回测：
+**看海量化开源版 2.3** 把这些琐事都打包好了。它是一个装在 Windows 上的独立桌面软件，从 2.2 起彻底去掉了对 QMT / miniQMT 的依赖，装好就能直接拉数据跑回测：
 
 <table>
 <tr>
@@ -139,7 +139,7 @@ def khHandlebar(data):
 
 > **安装提示：**
 > - **系统拦截弹窗**：首次运行如果遇到「Windows 已保护你的电脑」，是因为开源项目没有购买付费数字签名，点击「更多信息」→「仍要运行」即可。
-> - **老用户共存**：电脑里已经装了旧版 V2.1？**可以同时保留**。2.2 的程序、设置、数据、日志和 V2.1 各用各的，互不干扰。升级前建议看一眼 [从 V2.1 迁移说明](docs/从V2.1迁移.md)。
+> - **老用户共存**：电脑里已经装了旧版 V2.1？**可以同时保留**。2.2 及以后版本的程序、设置、数据、日志和 V2.1 各用各的，互不干扰。升级前建议看一眼 [从 V2.1 迁移说明](docs/从V2.1迁移.md)。
 
 ---
 
@@ -196,11 +196,11 @@ def khHandlebar(data):
 
 ---
 
-## 🆚 开源版 2.2 与 V3 对比
+## 🆚 开源版 2.3 与 V3 对比
 
-开源版 2.2 用来日常学习量化、验证策略想法已经够用。如果你需要跨平台、更多数据源、命令行批量回测或自动化功能，可以了解下 V3：
+开源版 2.3 用来日常学习量化、验证策略想法已经够用。如果你需要跨平台、更多数据源、命令行批量回测或自动化功能，可以了解下 V3：
 
-| 对比项 | 开源版 2.2 | V3 |
+| 对比项 | 开源版 2.3 | V3 |
 | :--- | :--- | :--- |
 | **操作系统** | Windows | Windows、Apple Silicon macOS 桌面版；Linux 命令行与 Web 工作台 |
 | **使用方式** | 图形界面 | 另有 CLI：不开界面也能下数据、回测、看结果，适合批量跑和远程服务器 |
@@ -233,7 +233,7 @@ python GUIkhQuant.py
 - **运行测试**：执行 `python -m pip install pytest`，然后运行 `python -m pytest tests`。
 - **构建安装包**：额外安装 `requirements-build.lock` 里的依赖和 Inno Setup 6，运行 `build_inno.bat`，生成的安装包在 `Output\` 目录下。
 - **仓库说明**：本仓库由看海量化主库的构建脚本生成，`PORT_BASE` 记录对应的主库提交。
-- **常用策略接口**：`khHistory`、`khKline`、`khMA`、`khPrice`、`khGet`、`khHas`、`khDuckDB`、`khDuckWrite`、MyTT 指标、缠论工具。注意 V2.1 的 `xtdata` 接口在开源版 2.2 里不可用，调用时会提示改用 `khHistory` 等本地接口。
+- **常用策略接口**：`khHistory`、`khKline`、`khMA`、`khPrice`、`khGet`、`khHas`、`khDuckDB`、`khDuckWrite`、MyTT 指标、缠论工具。注意 V2.1 的 `xtdata` 接口从开源版 2.2 起不可用，调用时会提示改用 `khHistory` 等本地接口。
 
 </details>
 
