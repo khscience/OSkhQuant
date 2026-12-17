@@ -37,6 +37,23 @@ plt.rcParams['font.family'] = 'sans-serif'
 plt.style.use('dark_background')
 
 
+def is_benchmark_available(benchmark_path, benchmark_df):
+    """benchmark.csv 存在且有真实收盘价时返回 True。
+
+    缺基准数据时读取流程会造一条恒为 1 的替代线（仅供画图），指标区据此标记"无基准"，
+    不再把替代线当真实基准算出 +0.00% / β=0 / 按 0 基准的 α。
+    """
+    try:
+        if not benchmark_path or not os.path.exists(benchmark_path):
+            return False
+        if benchmark_df is None or 'close' not in benchmark_df.columns:
+            return False
+        close = pd.to_numeric(benchmark_df['close'], errors='coerce')
+        return bool((close > 0).any() and not (close.dropna() == 1.0).all())
+    except Exception:
+        return False
+
+
 def resolve_benchmark_base_price(benchmark_df, daily_stats_df=None):
     """基于已加载的benchmark数据计算基准初始价，不在GUI线程请求外部数据源。"""
     try:
@@ -271,6 +288,7 @@ def read_backtest_result_data(backtest_dir):
         'daily_stats_original_df': daily_stats_original_df,
         'benchmark_df': benchmark_df,
         'benchmark_base_price': resolve_benchmark_base_price(benchmark_df, daily_stats_df),
+        'benchmark_available': is_benchmark_available(benchmark_path, benchmark_df),
         'benchmark_code': benchmark_code,
         'price_decimals': price_decimals,
     }
@@ -1493,6 +1511,7 @@ class BacktestResultWindow(QMainWindow):
         self.benchmark_code = data['benchmark_code']
         self.benchmark_base_price = data.get('benchmark_base_price')
         self.benchmark_df = data['benchmark_df']
+        self.benchmark_available = data.get('benchmark_available', True)
         self._update_benchmark_warning()
 
         config_row = data['config_row']
@@ -1729,6 +1748,7 @@ class BacktestResultWindow(QMainWindow):
             print(f"使用基准合约代码: {self.benchmark_code}")
             self.benchmark_base_price = resolve_benchmark_base_price(benchmark_df, daily_stats_df)
             self.benchmark_df = benchmark_df
+            self.benchmark_available = is_benchmark_available(benchmark_path, benchmark_df)
             self._update_benchmark_warning()
 
             # 更新基本信息
@@ -1947,6 +1967,14 @@ class BacktestResultWindow(QMainWindow):
                     print(f"计算阿尔法和贝塔时出错: {str(e)}")
                     self.info_labels["阿尔法"].setText("0.0000")
                     self.info_labels["贝塔"].setText("0.0000")
+
+                # 基准无数据：基准收益/年化/α/β 显示"--"并说明原因
+                if not getattr(self, 'benchmark_available', True):
+                    _no_bench_tip = f"基准 {getattr(self, 'benchmark_code', '') or ''} 在回测区间内没有数据，无法计算".replace("  ", " ")
+                    for _k in ("基准收益率", "基准年化收益率", "阿尔法", "贝塔"):
+                        if _k in self.info_labels:
+                            self.set_value_color(self.info_labels[_k], "--", 0)
+                            self.info_labels[_k].setToolTip(_no_bench_tip)
                 
                 # 计算年化波动率
                 if 'daily_return' in daily_stats_df.columns:
@@ -2167,7 +2195,7 @@ class BacktestResultWindow(QMainWindow):
             volatility = self.calculate_volatility(valid_returns)
             
             # 检查波动率是否为0
-            if volatility == 0 or pd.isna(volatility):
+            if pd.isna(volatility) or volatility <= 1e-12:  # 恒定收益时只剩浮点噪声
                 print("警告: 收益率波动率为0或NaN")
                 return 0.0
             
@@ -3206,7 +3234,7 @@ class BacktestResultWindow(QMainWindow):
             # 用一次 groupby 取代“对每个代码做一次全表布尔筛选”，复杂度从 O(代码数×N) 降到 O(N)；
             # 再用列数组 zip 迭代替代 iterrows，去掉逐行 Series 构造开销。
             for code, code_trades in trades_df.groupby('code', sort=False):
-                code_trades = code_trades.sort_values('time')  # 按时间排序
+                code_trades = code_trades.sort_values('time', kind='mergesort')  # 按时间稳定排序，同一时刻保持成交顺序
 
                 # 初始化股票持仓
                 position = 0
@@ -3230,12 +3258,13 @@ class BacktestResultWindow(QMainWindow):
                             sell_volume = min(position, volume)
                             profit_loss = (price - cost_basis) * sell_volume
 
-                            # 更新统计数据
-                            total_trades += 1
+                            # 更新统计数据（平盈亏卖出不计入胜负）
                             if profit_loss > 0:
+                                total_trades += 1
                                 winning_trades += 1
                                 total_profit += profit_loss
-                            else:
+                            elif profit_loss < 0:
+                                total_trades += 1
                                 total_loss -= profit_loss  # 转换为正数
 
                             # 更新持仓
@@ -3316,7 +3345,7 @@ class BacktestResultWindow(QMainWindow):
             # 按股票代码分组计算最大单笔盈亏
             # 同样用 groupby + zip 取代 per-code 全表筛选 + iterrows，O(代码数×N) → O(N)。
             for code, code_trades in trades_df.groupby('code', sort=False):
-                code_trades = code_trades.sort_values('time')  # 按时间排序
+                code_trades = code_trades.sort_values('time', kind='mergesort')  # 按时间稳定排序，同一时刻保持成交顺序
 
                 # 初始化股票持仓
                 position = 0

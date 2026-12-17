@@ -30,7 +30,11 @@ from khDataSource import (
     reset_data_source_manager,
 )
 from khPathUtils import get_backtest_results_dir, resolve_strategy_file
+# 行情时间统一按上海时区换算（与本机时区无关）
+from khTz import cn_fromtimestamp as _cn_fromts, cn_timestamp as _cn_ts, cn_now as _cn_now, cn_utc_offset_seconds as _cn_utc_offset
 from security_type_utils import is_listed_fund_code
+# 框架内价格取整直接用 price_rounding（与 khTrade 同口径），避免与 khQTTools.round_price 重名
+from price_rounding import round_price as _round_price_value
 from performance_config import get_performance_config
 from duckdb_storage.lock_retry import is_duckdb_lock_error, parse_duckdb_lock_error
 
@@ -243,11 +247,10 @@ def _time_values_to_epoch_seconds(time_values) -> np.ndarray:
 
 
 def _local_seconds_of_day(epoch_seconds: np.ndarray):
-    """返回 (本地日序号, 本地日内秒数)。本地时区与 datetime.fromtimestamp 一致。"""
+    """返回 (上海日序号, 上海日内秒数)。按上海时区换算，与本机时区无关。"""
     def _offset(value):
-        local_dt = datetime.datetime.fromtimestamp(float(value))
-        utc_dt = datetime.datetime.fromtimestamp(float(value), datetime.timezone.utc).replace(tzinfo=None)
-        return (local_dt - utc_dt).total_seconds()
+        # 固定按上海时区（原先取本机时区，机器不在 UTC+8 时分钟/tick 对齐整体偏移）
+        return _cn_utc_offset(float(value))
 
     if epoch_seconds.size == 0:
         empty = np.array([], dtype="float64")
@@ -617,7 +620,7 @@ def _time_info_epoch_seconds(time_info):
         dt_obj = time_info.get("_dt")
         if dt_obj is None:
             dt_obj = datetime.datetime.strptime(time_info["datetime"], "%Y-%m-%d %H:%M:%S")
-        return dt_obj.timestamp()
+        return _cn_ts(dt_obj)
     except Exception:
         return 0
 
@@ -627,7 +630,7 @@ def _callback_time_info(base_time_info, date_text, time_text, is_ms_timestamp):
     callback_dt = datetime.datetime.strptime(
         f"{date_text} {time_text}", "%Y-%m-%d %H:%M:%S"
     )
-    timestamp = int(callback_dt.timestamp() * (1000 if is_ms_timestamp else 1))
+    timestamp = int(_cn_ts(callback_dt) * (1000 if is_ms_timestamp else 1))
     result = dict(base_time_info or {})
     result.update({
         "date": date_text,
@@ -640,13 +643,52 @@ def _callback_time_info(base_time_info, date_text, time_text, is_ms_timestamp):
     return result
 
 
+def _invalidate_khhistory_framework_cache():
+    """只清 khHistory 的框架级内存缓存（用于动态分段切段）。
+
+    不调用 clear_khHistory_cache()：它还会清掉回看观测值（khDynamicLoader 自适应预读依赖）和统计。
+    khQTTools 若提供 clear_khHistory_framework_cache() 则优先使用，否则直接清两个框架级字典。
+    """
+    try:
+        import khQTTools as _khqt
+    except Exception:
+        return
+    clear_fn = getattr(_khqt, "clear_khHistory_framework_cache", None)
+    if callable(clear_fn):
+        try:
+            clear_fn()
+            return
+        except Exception:
+            pass
+    lock = getattr(_khqt, "_KHIST_CACHE_LOCK", None)
+    caches = [
+        getattr(_khqt, name, None)
+        for name in ("_KHIST_FRAMEWORK_CACHE", "_KHIST_FRAMEWORK_FIRST_TIME_CACHE")
+    ]
+    try:
+        if lock is not None:
+            with lock:
+                for cache in caches:
+                    if isinstance(cache, dict):
+                        cache.clear()
+        else:
+            for cache in caches:
+                if isinstance(cache, dict):
+                    cache.clear()
+    except Exception:
+        pass
+
+
 def _remember_callback_clock(framework, data):
     """记录本次策略回调看到的回测时钟，供 khHistory/khMA 等未传时间参数时使用。
 
     回测中这些函数若退回电脑当前时间，会读到回测时点之后的数据（未来数据）。
     """
     try:
-        time_info = data.get("__current_time__") if isinstance(data, dict) else None
+        # low/ultra_low 惰性路径传入的是 _LazyCurrentData（类 dict 但不是 dict），
+        # 原先 isinstance(data, dict) 判断使回测时钟停在第一天；改为凡有 get 方法的映射对象都读取。
+        getter = getattr(data, "get", None)
+        time_info = getter("__current_time__") if callable(getter) else None
         if isinstance(time_info, dict):
             dt_obj = time_info.get("_dt")
             if dt_obj is None and time_info.get("datetime"):
@@ -687,8 +729,9 @@ def _index_strings_to_local_epoch_seconds(index) -> np.ndarray:
     raw_seconds = (parsed.astype("int64") // 10**9).astype(np.int64)
 
     # pandas treats naive timestamps as UTC when converting to int64, while the
-    # original code used datetime.timestamp() in the machine's local timezone.
-    local_first = int(datetime.datetime.strptime(str(idx_as_str[0]), "%Y%m%d%H%M%S").timestamp())
+    # original code used datetime.timestamp() in the machine's local timezone;
+    # now it is always Shanghai time (independent of the host timezone).
+    local_first = int(_cn_ts(datetime.datetime.strptime(str(idx_as_str[0]), "%Y%m%d%H%M%S")))
     raw_first = int(raw_seconds[0])
     if local_first != raw_first:
         raw_seconds = raw_seconds + (local_first - raw_first)
@@ -743,7 +786,7 @@ def _normalize_daily_time_values(values) -> np.ndarray:
             if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool):
                 int_value = int(value)
                 value_is_ms = abs(int_value) > 10_000_000_000
-                dt = datetime.datetime.fromtimestamp(int_value / 1000 if value_is_ms else int_value)
+                dt = _cn_fromts(int_value / 1000 if value_is_ms else int_value)
                 if use_ms is None:
                     use_ms = value_is_ms
             else:
@@ -755,7 +798,7 @@ def _normalize_daily_time_values(values) -> np.ndarray:
                     use_ms = False
             day_start = datetime.datetime.combine(dt.date(), datetime.time())
             factor = 1000 if use_ms else 1
-            normalized.append(int(day_start.timestamp() * factor))
+            normalized.append(int(_cn_ts(day_start) * factor))
         except Exception:
             continue
     return np.array(normalized, dtype=np.int64)
@@ -801,7 +844,9 @@ from khTrade import (  # noqa: E402  撮合规则公共函数，与交易管理�
     order_price_outside_limits as _match_order_price_outside_limits,
     is_one_line_board as _match_is_one_line_board,
     match_warn_once as _match_warn_once,
+    limit_rate_for as _match_limit_rate_for,
 )
+from security_type_utils import is_listed_fund_code as _match_is_fund  # noqa: E402
 
 # 撮合检查依赖的行情字段：(可接受的字段名, 缺失时的影响说明)
 _MATCH_FIELD_OHLC = (
@@ -1006,6 +1051,8 @@ class PendingOrderManager:
         """
         filled_orders = []
         orders_to_remove = []
+        # 涨跌幅按成交日期取（创业板 2020-08-24 前 10%）
+        self._limit_trade_date = current_date
 
         for order_id, order in self._pending_orders.items():
             if order["status"] != OrderStatus.PENDING:
@@ -1280,36 +1327,8 @@ class PendingOrderManager:
             return bar_low <= stop_price
 
     def _get_limit_rate(self, code: str, market_data: dict = None) -> float:
-        """根据股票代码和名称判断涨跌停幅度，支持ST股票5%
-
-        Args:
-            code: 股票代码
-            market_data: 市场数据（可选，用于获取股票名称判断ST）
-
-        Returns:
-            涨跌停幅度
-        """
-        code_prefix = code[:3] if len(code) >= 3 else ""
-        code_suffix = code[-2:].upper() if len(code) >= 2 else ""
-
-        # 科创板：20%
-        if code_prefix in ["688", "689"]:
-            return 0.20
-        # 创业板：20%
-        if code_prefix in ["300", "301"]:
-            return 0.20
-        # 北交所：30%
-        if code_prefix in ["43", "83", "87"] or code_suffix == "BJ":
-            return 0.30
-
-        # ST股票：5%（通过股票名称判断）
-        if market_data:
-            stock_name = market_data.get("stockName", market_data.get("stock_name", ""))
-            if stock_name and ("ST" in stock_name.upper()):
-                return 0.05
-
-        # 主板/中小板：10%
-        return 0.10
+        """涨跌幅：与交易管理器共用 khTrade.limit_rate_for（创业板按成交日期区分 10%/20%）。"""
+        return _match_limit_rate_for(code, market_data, getattr(self, "_limit_trade_date", None))
 
     def _check_price_limit_for_pending(self, order: dict, market_data: dict) -> bool:
         """检查挂单是否受涨跌停限制
@@ -1335,7 +1354,7 @@ class PendingOrderManager:
         action = order["action"]
 
         limit_rate = self._get_limit_rate(code, market_data)
-        limit_up, limit_down = _match_calc_price_limits(pre_close, limit_rate)
+        limit_up, limit_down = _match_calc_price_limits(pre_close, limit_rate, 3 if _match_is_fund(code) else 2)
         if not _match_bar_consistent_with_limits(market_data, limit_up, limit_down):
             # 昨收价与行情口径不一致（复权/除权日/无涨跌幅限制），跳过涨跌停校验
             _match_warn_once(
@@ -1587,13 +1606,13 @@ class KLineTrigger(TriggerBase):
                 try:
                     current_time = datetime.datetime.strptime(timestamp, "%Y%m%d%H%M%S")
                 except:
-                    current_time = datetime.datetime.now()
+                    current_time = _cn_now()
             else:
                 try:
                     ts = float(timestamp)
-                    current_time = datetime.datetime.fromtimestamp(ts / 1000 if ts > 1e10 else ts)
+                    current_time = _cn_fromts(ts / 1000 if ts > 1e10 else ts)
                 except:
-                    current_time = datetime.datetime.now()
+                    current_time = _cn_now()
         
         # 对于1分钟K线，在每分钟的开始触发
         if self.period == "1m":
@@ -1672,13 +1691,13 @@ class CustomTimeTrigger(TriggerBase):
                 try:
                     current_time = datetime.datetime.strptime(timestamp, "%Y%m%d%H%M%S")
                 except:
-                    current_time = datetime.datetime.now()
+                    current_time = _cn_now()
             else:
                 try:
                     ts = float(timestamp)
-                    current_time = datetime.datetime.fromtimestamp(ts / 1000 if ts > 1e10 else ts)
+                    current_time = _cn_fromts(ts / 1000 if ts > 1e10 else ts)
                 except:
-                    current_time = datetime.datetime.now()
+                    current_time = _cn_now()
         
         # 计算当前时间的秒数（从午夜开始，含毫秒）
         current_seconds = (
@@ -1785,7 +1804,7 @@ class MyTraderCallback:
                     # 检查并转换毫秒级时间戳
                     if timestamp > 1e10:
                         timestamp = timestamp / 1000
-                    formatted_time = datetime.datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M:%S')
+                    formatted_time = _cn_fromts(timestamp).strftime('%Y-%m-%d %H:%M:%S')
                 except ValueError:
                     # 如果不是数字时间戳，尝试解析字符串
                     try:
@@ -1833,7 +1852,7 @@ class MyTraderCallback:
                     # 检查并转换毫秒级时间戳
                     if timestamp > 1e10:
                         timestamp = timestamp / 1000
-                    formatted_time = datetime.datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M:%S')
+                    formatted_time = _cn_fromts(timestamp).strftime('%Y-%m-%d %H:%M:%S')
                 except ValueError:
                     # 如果不是数字时间戳，尝试解析字符串
                     try:
@@ -2282,6 +2301,9 @@ class KhQuantFramework:
         self.time_field_cache = {}
         self.time_idx_cache = {}
         index_time_map_cache = {}
+        # 切段后旧 DataFrame 释放、新 DataFrame 可能复用同一 id()，khHistory 框架级内存缓存
+        # （键含 id(source_df)）会命中上一段的陈旧窗口；切段时清掉框架级缓存（条目另有身份校验）。
+        _invalidate_khhistory_framework_cache()
         use_searchsorted_time_index = _use_searchsorted_time_index(self.config)
 
         # 构建新缓存
@@ -2362,7 +2384,7 @@ class KhQuantFramework:
                     day,
                     datetime.time(seconds // 3600, (seconds % 3600) // 60, seconds % 60),
                 )
-                axis.append(int(dt.timestamp()))
+                axis.append(int(_cn_ts(dt)))
         logging.info(f"自定义时间触发模式：生成了{len(axis)}个时间点")
         return axis
 
@@ -2618,9 +2640,9 @@ class KhQuantFramework:
             init_data = {
                 "__current_time__": {
                     "timestamp": int(time.time()),
-                    "datetime": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "date": datetime.datetime.now().strftime("%Y-%m-%d"),
-                    "time": datetime.datetime.now().strftime("%H:%M:%S")
+                    "datetime": _cn_now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "date": _cn_now().strftime("%Y-%m-%d"),
+                    "time": _cn_now().strftime("%H:%M:%S")
                 },
                 "__account__": self.trade_mgr.assets,
                 "__positions__": self.trade_mgr.positions,
@@ -3047,12 +3069,33 @@ class KhQuantFramework:
         action = signal.get("action")
         # 复权K线可能比价格精度多一位（如前复权 11.132 对信号价 11.13），先按同一精度取整再比较
         decimals = _security_price_decimals(signal.get("code", ""), self.price_decimals)
-        high_bound, low_bound = round(bar_high, decimals), round(bar_low, decimals)
+        high_bound, low_bound = _round_price_value(bar_high, decimals), _round_price_value(bar_low, decimals)
         if (action == "buy" and price > high_bound + 1e-9) or (action == "sell" and price < low_bound - 1e-9):
             logging.debug(f"[撮合] 市价单 {signal.get('code')} {action} 信号价{price} 超出当根"
                           f"[{bar_low}, {bar_high}]，按当前价{current}成交")
-            signal["price"] = round(current, decimals)
+            signal["price"] = _round_price_value(current, decimals)
         return signal
+
+    def _valid_mark_price(self, price, code=None) -> bool:
+        """估值用价格须为有限正数。
+
+        普通前复权在早年数据上可能扣成负价：这种价格不能用来计持仓市值，
+        否则会出现负市值、负总资产。遇到时提示一次，调用方回退到上一有效价。
+        """
+        try:
+            value = float(price)
+        except (TypeError, ValueError):
+            return False
+        if np.isfinite(value) and value > 0:
+            return True
+        if np.isfinite(value) and not getattr(self, "_nonpositive_mark_warned", False):
+            self._nonpositive_mark_warned = True
+            logging.warning(
+                "%s 的复权价不大于 0（%s），持仓按上一有效价估值。普通前/后复权在早年数据上可能"
+                "扣成负价，建议改用等比前复权/等比后复权。此提示只显示一次。",
+                code or "持仓", value,
+            )
+        return False
 
     def _prepare_signal_price(self, signal, timestamp, market_data=None):
         """Normalize one signal to the security's execution price basis and precision."""
@@ -3086,10 +3129,20 @@ class KhQuantFramework:
                 if value is not None and pd.notna(value):
                     signal[field] = float(value) * factor
             signal["_framework_etf_raw_price"] = True
+        # 改用 round_price（先消浮点尾差再四舍五入），18.325 与 18.325000000000003 取同一分位
         if "price" in signal:
-            signal["price"] = round(float(signal["price"]), decimals)
+            original_price = float(signal["price"])
+            signal["price"] = _round_price_value(original_price, decimals)
+            # 复权价为负/近零或取整后为 0 时告警；成交环节（khTrade）统一拒单并计数
+            if not (signal["price"] > 0):
+                _match_warn_once(
+                    self,
+                    f"nonpositive_signal_price:{code}",
+                    f"{code} 信号价 {original_price} 取整到 {decimals} 位后为 {signal['price']}（不大于0），"
+                    f"该笔委托将被拒绝。常见于前复权等差口径出现负价/近零价（同一股票仅提示一次）",
+                )
         if signal.get("stop_price") is not None:
-            signal["stop_price"] = round(float(signal["stop_price"]), decimals)
+            signal["stop_price"] = _round_price_value(float(signal["stop_price"]), decimals)
         return signal
 
     def _pending_execution_market_data(self, current_data, timestamp):
@@ -3245,8 +3298,14 @@ class KhQuantFramework:
                 if _field_specs:
                     _warn_missing_match_fields(self, code, stock_data, _field_specs)
 
-            # 2. 市价单：直接成交（保持现有行为，完全不校验）
+            # 2. 市价单：只做一字板校验（与挂单路径的市价单同一规则），其余直接成交
             if order_type == "market":
+                if self._match_config.get("price_limit", {}).get("enabled", True) and stock_data:
+                    _ol_ok, _ol_reason = self.trade_mgr.check_one_line_board(signal, stock_data)
+                    if not _ol_ok:
+                        signal["_reject_reason"] = _ol_reason
+                        self.trade_mgr._log_order_reject(signal, _ol_reason)
+                        continue
                 # 信号价超出当根K线范围时按当前价成交（例如按涨停价报单保证成交）
                 self._clamp_market_price_to_bar(signal, stock_data)
                 # 检查成交量限制（如果启用）
@@ -3878,6 +3937,9 @@ class KhQuantFramework:
                 # DuckDB.  Keep them in an internal sidecar so khHistory can
                 # serve fq="none" without a second full-market database pass.
                 self._khhistory_raw_data_ref = {}
+                # 自定义定时触发会把整段数据裁成"只剩触发时点"，
+                # 这时 historical_data_ref 不是连续 K 线，khHistory/khMA 不能直接用它
+                self._historical_data_trigger_filtered = False
                 total_stocks = len(stock_codes)
                 
                 # 初始化加载进度显示
@@ -4082,6 +4144,7 @@ class KhQuantFramework:
                                 # 判断是否为自定义时间触发
                                 if isinstance(self.trigger, CustomTimeTrigger):
                                     # 对于自定义时间触发，只保留触发时间点附近的数据
+                                    self._historical_data_trigger_filtered = True
                                     df = public_df
                                     if 'time' in df.columns:
                                         # tick 的 time 可能读出为 datetime64(#13)，float(datetime64) 得到纳秒值
@@ -4253,7 +4316,7 @@ class KhQuantFramework:
                     _filtered_times = []
                     for _ts in all_times:
                         _ts_int = int(_ts)
-                        _dt = datetime.datetime.fromtimestamp(_ts_int / 1000 if _ts_int > 1e10 else _ts_int)
+                        _dt = _cn_fromts(_ts_int / 1000 if _ts_int > 1e10 else _ts_int)
                         if _bt_start_dt <= _dt < _bt_end_dt:
                             _filtered_times.append(_ts)
                     if len(_filtered_times) != len(all_times):
@@ -4407,7 +4470,7 @@ class KhQuantFramework:
             for time_point in all_times:
                 try:
                     timestamp = int(time_point)
-                    dt = datetime.datetime.fromtimestamp(timestamp / 1000 if self._is_ms_timestamp else timestamp)
+                    dt = _cn_fromts(timestamp / 1000 if self._is_ms_timestamp else timestamp)
                     trading_days.add(dt.strftime("%Y-%m-%d"))
                 except:
                     pass
@@ -4451,7 +4514,7 @@ class KhQuantFramework:
             if len(all_times) <= _TIME_LOOKUP_THRESHOLD:
                 def _build_time_info(ts):
                     try:
-                        dt = datetime.datetime.fromtimestamp(ts / 1000 if self._is_ms_timestamp else ts)
+                        dt = _cn_fromts(ts / 1000 if self._is_ms_timestamp else ts)
                         return {
                             "timestamp": ts,
                             "datetime": dt.strftime("%Y-%m-%d %H:%M:%S"),
@@ -4483,7 +4546,7 @@ class KhQuantFramework:
                 _ts_div2 = 1000 if self._is_ms_timestamp else 1
                 for ts in all_times:
                     try:
-                        _dt_obj = datetime.datetime.fromtimestamp(ts / _ts_div2)
+                        _dt_obj = _cn_fromts(ts / _ts_div2)
                         _date_bucket2.setdefault(_dt_obj.date(), []).append(ts)
                     except Exception:
                         pass
@@ -4668,7 +4731,7 @@ class KhQuantFramework:
                     time_info = _time_info_lookup[current_time]
                 else:
                     try:
-                        dt = datetime.datetime.fromtimestamp(current_time / 1000 if self._is_ms_timestamp else current_time)
+                        dt = _cn_fromts(current_time / 1000 if self._is_ms_timestamp else current_time)
                         time_info = {
                             "timestamp": current_time,
                             "datetime": dt.strftime("%Y-%m-%d %H:%M:%S"),
@@ -5277,7 +5340,7 @@ class KhQuantFramework:
 
                 # 保存回测汇总指标
                 try:
-                    if len(daily_stats_df) >= 2:
+                    if len(daily_stats_df) >= 1:  # 单日回测（起止同一交易日）也写汇总，原 >= 2 时静默不写
                         init_capital = self.backtest_records['init_capital']
                         final_capital = daily_stats_df['total_asset'].iloc[-1]
 
@@ -5291,7 +5354,8 @@ class KhQuantFramework:
                         total_return = (final_capital - init_capital) / init_capital * 100 if init_capital > 0 else 0
 
                         # 计算年化收益率: ((1+R)^(250/n)-1)*100%
-                        if trade_days > 0 and init_capital > 0:
+                        # 只有一个交易日时不年化
+                        if trade_days > 1 and init_capital > 0:
                             total_return_decimal = (final_capital / init_capital) - 1
                             annual_return = (pow(1 + total_return_decimal, 250/trade_days) - 1) * 100
                         else:
@@ -5319,6 +5383,14 @@ class KhQuantFramework:
                                 for item in self._duckdb_lock_skipped
                             ),
                         }
+                        # 有非正价拒单时才写入该列并告警（无拒单时 summary 与旧版逐字节一致）
+                        _nonpos_rejects = int(getattr(self.trade_mgr, "nonpositive_price_reject_count", 0) or 0)
+                        if _nonpos_rejects > 0:
+                            summary['nonpositive_price_rejects'] = _nonpos_rejects
+                            logging.warning(
+                                f"本次回测有 {_nonpos_rejects} 笔委托因价格不大于0被拒绝"
+                                f"（复权价为负/近零或取整后为0），请检查复权口径"
+                            )
                         _safe_to_csv(pd.DataFrame([summary]), os.path.join(backtest_dir, "summary.csv"), "回测汇总")
                         if self._duckdb_lock_skipped:
                             _safe_to_csv(
@@ -5605,7 +5677,7 @@ class KhQuantFramework:
                 else:
                     current_time      = datetime.datetime.strptime(timestamp, "%Y%m%d%H%M%S")
                     current_date      = current_time.date()
-                    current_ts_seconds = current_time.timestamp()
+                    current_ts_seconds = _cn_ts(current_time)
                     self._cached_timestamp = {'str': timestamp, 'datetime': current_time,
                                               'date': current_date, 'ts_seconds': current_ts_seconds}
             else:
@@ -5615,7 +5687,7 @@ class KhQuantFramework:
                     current_date      = self._cached_timestamp['date']
                     current_ts_seconds = self._cached_timestamp['ts_seconds']
                 else:
-                    current_time      = datetime.datetime.fromtimestamp(ts_seconds)
+                    current_time      = _cn_fromts(ts_seconds)
                     current_date      = current_time.date()
                     current_ts_seconds = ts_seconds
                     self._cached_timestamp = {'ts_seconds': ts_seconds, 'datetime': current_time,
@@ -5675,6 +5747,9 @@ class KhQuantFramework:
                         elif 'close' in d and pd.notna(d['close']):
                             # K线数据：使用close字段
                             price_val = d['close']
+                        # 非正复权价不能用来估值（会出现负市值/负总资产），回退到上一有效价
+                        if price_val is not None and not self._valid_mark_price(price_val, code):
+                            price_val = None
                     # data 中无有效价格时，回退到持仓里的现价/成本价
                     if price_val is None and code in positions:
                         cp = positions[code].get('current_price')
@@ -5764,7 +5839,7 @@ class KhQuantFramework:
                     signal_records.append({
                         # 优先使用 signal 中的 timestamp（挂单成交时间），否则使用当前时间。
                         'datetime': (
-                            datetime.datetime.fromtimestamp(
+                            _cn_fromts(
                                 signal['timestamp'] / 1000 if signal['timestamp'] > 1e10 else signal['timestamp']
                             )
                             if 'timestamp' in signal and signal['timestamp'] > 0
@@ -5834,13 +5909,13 @@ class KhQuantFramework:
                     try:
                         today_times = [
                             t for t in self.all_times
-                            if datetime.datetime.fromtimestamp(float(t) / _ts_div).date() == current_date
+                            if _cn_fromts(float(t) / _ts_div).date() == current_date
                         ]
                     except Exception:
                         # 出错时使用传统循环方式作为备选
                         for t in self.all_times:
                             try:
-                                t_time = datetime.datetime.fromtimestamp(float(t) / _ts_div)
+                                t_time = _cn_fromts(float(t) / _ts_div)
                                 
                                 if t_time.date() == current_date:
                                     today_times.append(t)
@@ -6003,7 +6078,7 @@ class KhQuantFramework:
                     continue
                 if code in data:
                     price = data[code].get('lastPrice') or data[code].get('close')
-                    if price and price > 0:
+                    if price is not None and pd.notna(price) and price > 0:
                         daily_prices[code] = price
                         continue
                 missing_codes.append(code)
@@ -6027,11 +6102,11 @@ class KhQuantFramework:
                 current_price = daily_prices[code]
             # 备选方案：使用触发数据中的价格
             # 先检查lastPrice判断是否是tick数据（tick数据的close字段值为nan）
-            elif code in data and 'lastPrice' in data[code]:
+            elif code in data and 'lastPrice' in data[code] and self._valid_mark_price(data[code]['lastPrice'], code):
                 # Tick数据：优先使用lastPrice字段
                 current_price = data[code]['lastPrice']
-            elif code in data and 'close' in data[code]:
-                # K线数据：使用close字段
+            elif code in data and 'close' in data[code] and self._valid_mark_price(data[code]['close'], code):
+                # K线数据：使用close字段（非正复权价不用于估值）
                 current_price = data[code]['close']
             # 备选方案：使用持仓记录的价格
             elif 'current_price' in positions[code] and positions[code]['current_price'] > 0:

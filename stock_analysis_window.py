@@ -34,6 +34,50 @@ plt.style.use('dark_background')
 TRADE_FEE_FIELDS = ('commission', 'stamp_tax', 'transfer_fee', 'flow_fee')
 
 
+def _price_win_rate(stock_trades):
+    """按回测结果窗口同一规则计算胜率（小数 0~1）。
+
+    规则与 BacktestResultWindow.calculate_win_rate_and_profit_ratio 一致：
+    按成交价计算的移动平均成本，不含手续费；每笔有持仓的卖出计一次，
+    卖出量超过持仓时按持仓量计算；盈亏为 0 的卖出、无持仓的卖出不计入分母。
+    """
+    if stock_trades is None or len(stock_trades) == 0:
+        return 0.0
+    if 'action' not in stock_trades.columns or 'price' not in stock_trades.columns \
+            or 'volume' not in stock_trades.columns:
+        return 0.0
+    position = 0.0
+    cost_basis = 0.0
+    wins = 0
+    decided = 0
+    for action, price, volume in zip(stock_trades['action'].values,
+                                     stock_trades['price'].values,
+                                     stock_trades['volume'].values):
+        try:
+            price = float(price)
+            volume = float(volume)
+        except (TypeError, ValueError):
+            continue
+        if pd.isna(price) or pd.isna(volume):
+            continue
+        side = str(action).strip().lower()
+        if side in ('buy', '买入'):
+            new_position = position + volume
+            if new_position > 0:
+                cost_basis = (cost_basis * position + price * volume) / new_position
+            position = new_position
+        elif side in ('sell', '卖出') and position > 0:
+            sell_volume = min(position, volume)
+            profit_loss = (price - cost_basis) * sell_volume
+            if profit_loss > 0:
+                wins += 1
+                decided += 1
+            elif profit_loss < 0:
+                decided += 1
+            position -= sell_volume
+    return wins / decided if decided > 0 else 0.0
+
+
 def _trade_total_fee(row):
     """返回一笔成交的完整费用，空值和旧报告缺失字段按 0 处理。"""
     total = 0.0
@@ -594,7 +638,7 @@ class StockAnalysisWindow(QMainWindow):
         # 确保datetime列是datetime类型
         if 'datetime' in stock_trades.columns:
             stock_trades['datetime'] = pd.to_datetime(stock_trades['datetime'])
-            stock_trades = stock_trades.sort_values('datetime')
+            stock_trades = stock_trades.sort_values('datetime', kind='mergesort')  # 稳定排序，同一时刻保持成交顺序
 
         # 重置索引，避免后续操作出错
         stock_trades = stock_trades.reset_index(drop=True)
@@ -776,11 +820,13 @@ class StockAnalysisWindow(QMainWindow):
                 pnl = 0  # 买入时盈亏为0
             elif action == 'sell':
                 # 卖出：计算盈亏
-                if position > 0 and total_cost > 0:
-                    # 计算卖出部分的成本（按比例分摊）
-                    sell_cost = (total_cost / position) * volume
+                if position > 0 and volume > 0:
+                    # 计算卖出部分的成本（按比例分摊）；卖出量超过持仓时按持仓量计算
+                    sell_vol = min(volume, position)
+                    sell_cost = (total_cost / position) * sell_vol
+                    sell_amount = amount * sell_vol / volume
                     # 盈亏 = 卖出金额 - 卖出成本 - 手续费
-                    pnl = amount - sell_cost - commission
+                    pnl = sell_amount - sell_cost - commission
                     # 更新剩余持仓成本
                     total_cost -= sell_cost
                 else:
@@ -853,13 +899,9 @@ class StockAnalysisWindow(QMainWindow):
         # 总盈亏 = 已实现 + 未实现
         total_pnl = realized_pnl + unrealized_pnl
 
-        # 计算胜率 - 只统计卖出交易中盈利的次数
-        sell_trades_df = stock_trades[stock_trades['action'] == 'sell']
-        if len(sell_trades_df) > 0:
-            profitable_sells = len(sell_trades_df[sell_trades_df['pnl'] > 0])
-            win_rate = (profitable_sells / len(sell_trades_df) * 100)
-        else:
-            win_rate = 0
+        # 计算胜率 - 与回测结果窗口同一规则：按成交价计算，不赚不亏的卖出、
+        # 无持仓的卖出不计入分母
+        win_rate = _price_win_rate(stock_trades) * 100
 
         # 格式化显示 - 红色代表盈利，绿色代表亏损
         pnl_color = "#F44336" if total_pnl >= 0 else "#4CAF50"
@@ -1180,9 +1222,11 @@ class StockAnalysisWindow(QMainWindow):
                         total_cost += amount + commission
                         position += volume
                     elif action == 'sell':
-                        if position > 0:
-                            sell_cost = (total_cost / position) * volume
-                            pnl = amount - sell_cost - commission
+                        if position > 0 and volume > 0:
+                            # 卖出量超过持仓时按持仓量计算，与逐笔盈亏表一致
+                            sell_vol = min(volume, position)
+                            sell_cost = (total_cost / position) * sell_vol
+                            pnl = amount * sell_vol / volume - sell_cost - commission
                             cum_realized_pnl += pnl
                             total_cost -= sell_cost
                         position -= volume

@@ -18,7 +18,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from .data_quality import validate_kline_quality
+from .data_quality import MarketDataQualityError, validate_kline_quality
 from .time_utils import coerce_market_time
 from .lock_retry import is_duckdb_lock_error, retry_on_duckdb_lock
 from .config import resolve_stock_db_path
@@ -1549,6 +1549,17 @@ class StockDB:
             return 0
         for column in selected:
             updates[column] = pd.to_numeric(updates[column], errors='coerce')
+        # 本方法不经过 save_kline 的质量校验；若被用来改原始价格列，
+        # 不允许写入 <=0 的价格（空值会被 COALESCE 保留旧值，不算坏值）。
+        raw_price_columns = [c for c in ('open', 'high', 'low', 'close') if c in selected]
+        if raw_price_columns:
+            nonpositive = updates[raw_price_columns].le(0).any(axis=1)
+            if bool(nonpositive.any()):
+                sample = ", ".join(str(v) for v in updates.loc[nonpositive, 'time'].head(3))
+                raise MarketDataQualityError(
+                    f"{self.stock_code} {period} 数据质量校验失败: 列更新包含 "
+                    f"{int(nonpositive.sum())} 条原始价格≤0的K线，样本时间: {sample}"
+                )
         updates = updates[['time'] + selected].dropna(subset=selected, how='all')
         if period == '1d':
             updates = (

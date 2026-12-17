@@ -67,15 +67,13 @@ def fake_history(monkeypatch):
 
 @pytest.fixture
 def night_clock(monkeypatch):
-    """模拟夜间墙钟(22:00:00)：is_trade_time() 为 False。"""
-    real_strftime = time.strftime
+    """模拟夜间墙钟(北京时间 22:00:00)：is_trade_time() 为 False。
 
-    def _strftime(fmt, *args):
-        if fmt == "%H%M%S" and not args:
-            return "220000"
-        return real_strftime(fmt, *args)
+    is_trade_time 用 khTz 的北京时间(_cn_now)，不再走 time.strftime；
+    只打 strftime 补丁时，交易时段内跑测试会失败。"""
+    import datetime as _dt
 
-    monkeypatch.setattr(khQTTools.time, "strftime", _strftime)
+    monkeypatch.setattr(khQTTools, "_cn_now", lambda: _dt.datetime(2026, 12, 14, 22, 0, 0))
     assert khQTTools.is_trade_time() is False
 
 

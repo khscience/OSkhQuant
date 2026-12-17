@@ -17,9 +17,15 @@ class MarketDataQualityError(ValueError):
 
 
 def invalid_traded_kline_mask(df: Optional[pd.DataFrame]) -> pd.Series:
-    """Return rows that report trading activity but have unusable raw OHLC."""
-    if df is None or df.empty or not set(_OHLC_COLUMNS).issubset(df.columns):
-        index = getattr(df, "index", None)
+    """Return rows that report trading activity but have unusable raw OHLC.
+
+    按实际提供的价格列判断：有成交且（提供的价格全为 0，或收盘价 <=0/无效，
+    或四列齐全时任一价格无效）即视为坏行。缺价格列的写入不再整批放行；
+    只给收盘价+成交量的部分字段写入仍合法。
+    """
+    index = getattr(df, "index", None)
+    present = [column for column in _OHLC_COLUMNS if df is not None and column in df.columns]
+    if df is None or df.empty or not present:
         return pd.Series(False, index=index, dtype="bool")
 
     traded = pd.Series(False, index=df.index, dtype="bool")
@@ -34,15 +40,20 @@ def invalid_traded_kline_mask(df: Optional[pd.DataFrame]) -> pd.Series:
     if not has_trade_measure or not traded.any():
         return pd.Series(False, index=df.index, dtype="bool")
 
-    prices = df.loc[:, list(_OHLC_COLUMNS)].apply(pd.to_numeric, errors="coerce")
+    prices = df.loc[:, present].apply(pd.to_numeric, errors="coerce")
     finite = pd.DataFrame(
         np.isfinite(prices.to_numpy(dtype="float64", na_value=np.nan)),
         index=prices.index,
         columns=prices.columns,
     )
     all_zero = prices.eq(0).all(axis=1)
-    missing_or_nonfinite = ~finite.all(axis=1)
-    return traded & (all_zero | missing_or_nonfinite)
+    bad = all_zero
+    if len(present) == len(_OHLC_COLUMNS):
+        bad = bad | ~finite.all(axis=1)
+    if "close" in present:
+        close = prices["close"]
+        bad = bad | ~finite["close"] | close.le(0)
+    return traded & bad
 
 
 def validate_kline_quality(
@@ -68,6 +79,6 @@ def validate_kline_quality(
     identity = " ".join(value for value in (stock_code, period) if value).strip()
     prefix = f"{identity} " if identity else ""
     raise MarketDataQualityError(
-        f"{prefix}数据质量校验失败: 检测到 {invalid_count} 条有成交但 OHLC 全零或无效的K线"
+        f"{prefix}数据质量校验失败: 检测到 {invalid_count} 条有成交但 OHLC 全零、收盘价≤0或无效的K线"
         + (f"，样本时间: {sample_text}" if sample_text else "")
     )

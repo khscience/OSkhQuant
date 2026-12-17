@@ -27,6 +27,7 @@ APP_MODULES = [
     "stock_analysis_window", "update_manager", "kh_first_run", "kh_v3_intro", "khFrame", "khQTTools",
     "khQuantImport", "khDataSource", "duckdb_storage.viewer",
     "duckdb_storage.baostock_import_worker", "duckdb_storage.tushare_import_worker",
+    "duckdb_storage.tdx_dialog", "duckdb_storage.tdx_service",
 ]
 
 
@@ -86,6 +87,8 @@ FORBIDDEN_PATTERNS = [
     (r"series2-update", "其他版本的更新通道"),
     (r"国金证券QMT交易端|userdata_mini", "QMT 路径"),
     (r"launch_web_workbench|web_launcher", "网页端"),
+    (r"tdx_cloud|tdxaidata", "通达信后台 Key 模式"),
+    (r"download_ledger|data_hub", "V3 综合数据管理"),
 ]
 
 

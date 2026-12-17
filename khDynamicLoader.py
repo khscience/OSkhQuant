@@ -460,13 +460,14 @@ class DynamicDataLoader:
         """
         try:
             if isinstance(current_time, (int, float)):
-                # 时间戳处理
+                # 时间戳处理：按上海时区换算日期（与本机时区无关）
+                from khTz import cn_fromtimestamp
                 if current_time > 1e10:
                     # 毫秒级时间戳
-                    dt = datetime.datetime.fromtimestamp(current_time / 1000)
+                    dt = cn_fromtimestamp(current_time / 1000)
                 else:
                     # 秒级时间戳
-                    dt = datetime.datetime.fromtimestamp(current_time)
+                    dt = cn_fromtimestamp(current_time)
                 return dt.strftime("%Y%m%d")
             else:
                 # 字符串/datetime: 先去分隔符再取前8位日期。

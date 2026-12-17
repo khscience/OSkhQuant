@@ -69,7 +69,9 @@ def test_khma_explicit_end_time_is_respected(monkeypatch, fake_history):
 def test_khma_without_framework_still_uses_wall_clock(monkeypatch, fake_history):
     _set_framework(monkeypatch, None)
     khQTTools.khMA("600000.SH", 5, fre_step="1d")
-    assert fake_history == [_dt.datetime.now().strftime("%Y%m%d")]
+    # 未在回测中时按北京时间的"今天"（与本机时区无关）
+    from khTz import cn_now
+    assert fake_history == [cn_now().strftime("%Y%m%d")]
 
 
 def test_backtest_clock_str_ignores_non_backtest_and_missing_clock(monkeypatch):

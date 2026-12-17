@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import os
 
 from security_type_utils import is_listed_fund_code
+# 价格取整统一用 round_price（先消浮点尾差再四舍五入），避免 ulp 级尾差翻一分
+from price_rounding import round_price
 
 # 开源版不依赖 xtquant：委托/成交/持仓记录沿用 xtconstant 的真实数值
 import kh_constants as xtconstant
@@ -58,12 +60,45 @@ def get_pre_close(market_data) -> float:
     return 0.0
 
 
-def calc_price_limits(pre_close: float, limit_rate: float) -> tuple:
-    """按昨收价和涨跌幅计算 (涨停价, 跌停价)，与历史口径一致：两位小数取整，跌停价最低 0.01。"""
-    limit_up = round(pre_close * (1 + limit_rate), 2)
-    limit_down = round(pre_close * (1 - limit_rate), 2)
-    limit_down = max(limit_down, 0.01)
+def calc_price_limits(pre_close: float, limit_rate: float, decimals: int = 2) -> tuple:
+    """按昨收价和涨跌幅计算 (涨停价, 跌停价)：按报价精度四舍五入（股票两位、场内基金三位），
+    跌停价不低于一个最小报价单位。"""
+    # 交易所涨跌停价按四舍五入，内置 round 在 13.585 这类半分价上会取低。
+    # 场内基金报价三位小数，涨跌停价同样三位（原先统一两位，1.542 被算成 1.54 误判涨停）。
+    limit_up = round_price(pre_close * (1 + limit_rate), decimals)
+    limit_down = round_price(pre_close * (1 - limit_rate), decimals)
+    limit_down = max(limit_down, 10 ** -decimals)
     return limit_up, limit_down
+
+
+# 创业板注册制改革首日：此前创业板涨跌幅为 10%，此后 20%
+CHINEXT_20PCT_START = "20200824"
+
+
+def limit_rate_for(code: str, market_data=None, trade_date=None) -> float:
+    """按板块（及成交日期）给出涨跌幅；即时撮合与挂单撮合共用。
+
+    科创板 20%；创业板 2020-08-24 起 20%、此前 10%；北交所 30%；名称含 ST 的 5%；其余 10%。
+    trade_date 缺省时按当前规则。
+    """
+    code = str(code or "")
+    code_prefix = code[:3]
+    code_suffix = code[-2:].upper() if len(code) >= 2 else ""
+    if code_prefix in ("688", "689"):
+        return 0.20
+    if code_prefix in ("300", "301"):
+        d = str(trade_date or "").replace("-", "").replace("/", "")[:8]
+        if len(d) == 8 and d < CHINEXT_20PCT_START:
+            return 0.10
+        return 0.20
+    if code[:2] in ("43", "83", "87", "92") and code_suffix in ("BJ", "") or code_suffix == "BJ":
+        return 0.30
+    if market_data:
+        get = getattr(market_data, "get", None)
+        stock_name = (get("stockName", get("stock_name", "")) if callable(get) else "") or ""
+        if stock_name and "ST" in str(stock_name).upper():
+            return 0.05
+    return 0.10
 
 
 def bar_consistent_with_limits(market_data, limit_up: float, limit_down: float) -> bool:
@@ -120,6 +155,7 @@ class KhTradeManager:
     def __init__(self, config, callback=None):
         self.config = config
         self.callback = callback  # 保存回调对象
+        self.nonpositive_price_reject_count = 0  # 非正价拒单计数
         self.orders = {}  # 订单管理
         self.assets = {}  # 资产管理
         self.trades = {}  # 成交管理
@@ -268,27 +304,8 @@ class KhTradeManager:
         Returns:
             涨跌停幅度（如0.10表示10%）
         """
-        code_prefix = code[:3] if len(code) >= 3 else ""
-        code_suffix = code[-2:].upper() if len(code) >= 2 else ""
-
-        # 科创板：20%
-        if code_prefix in ["688", "689"]:
-            return 0.20
-        # 创业板：20%
-        if code_prefix in ["300", "301"]:
-            return 0.20
-        # 北交所：30%
-        if code_prefix in ["43", "83", "87"] or code_suffix == "BJ":
-            return 0.30
-
-        # ST股票：5%（通过股票名称判断）
-        if market_data:
-            stock_name = market_data.get("stockName", market_data.get("stock_name", ""))
-            if stock_name and ("ST" in stock_name.upper()):
-                return 0.05
-
-        # 主板/中小板：10%
-        return 0.10
+        # 规则收敛到 limit_rate_for，创业板按成交日期区分 10%/20%
+        return limit_rate_for(code, market_data, getattr(self, "current_backtest_date", None))
 
     def get_price_limits(self, code: str, market_data: dict):
         """计算当根适用的 (涨停价, 跌停价)。
@@ -301,7 +318,9 @@ class KhTradeManager:
         pre_close = get_pre_close(market_data)
         if pre_close <= 0:
             return None
-        limit_up, limit_down = calc_price_limits(pre_close, self._get_limit_rate(code, market_data))
+        limit_up, limit_down = calc_price_limits(
+            pre_close, self._get_limit_rate(code, market_data), self._price_decimals_for_code(code)
+        )
         if not bar_consistent_with_limits(market_data, limit_up, limit_down):
             match_warn_once(
                 self,
@@ -362,6 +381,56 @@ class KhTradeManager:
             return False, f"跌停无法卖出 - 当前:{current_price:.2f} 跌停:{limit_down:.2f}"
 
         return True, ""
+
+    def check_one_line_board(self, signal: dict, market_data: dict) -> tuple:
+        """市价单的涨跌停校验：只拦一字板（开高低全在涨/跌停价），返回 (是否可交易, 拒绝原因)。
+
+        此前当根市价单完全不做涨跌停校验，一字涨停照样买入、一字跌停照样卖出；
+        与挂单路径的市价单（_check_price_limit_for_pending）统一为"仅一字板不可成交"。
+        盘中打开过的涨跌停仍可成交（市价单不做收盘封板检测）。
+        """
+        if not market_data:
+            return True, ""
+        if not self.match_config.get("price_limit", {}).get("check_one_line", True):
+            return True, ""
+        limits = self.get_price_limits(signal["code"], market_data)
+        if limits is None:
+            return True, ""
+        limit_up, limit_down = limits
+        action = signal.get("action")
+        if action == "buy" and is_one_line_board(market_data, limit_up):
+            return False, f"一字涨停，无法买入 - 涨停价:{limit_up:.2f}"
+        if action == "sell" and is_one_line_board(market_data, limit_down):
+            return False, f"一字跌停，无法卖出 - 跌停价:{limit_down:.2f}"
+        return True, ""
+
+    @staticmethod
+    def _price_is_tradable(price) -> bool:
+        """价格是否可用于成交：有限且大于 0。"""
+        try:
+            value = float(price)
+        except (TypeError, ValueError):
+            return False
+        return math.isfinite(value) and value > 0
+
+    def _reject_nonpositive_price(self, signal: dict, price, stage: str) -> bool:
+        """非正价/非有限价拒单：写日志、计数，不抛异常。"""
+        self.nonpositive_price_reject_count = getattr(self, "nonpositive_price_reject_count", 0) + 1
+        reason = (
+            f"{stage}不大于0（{price}），拒绝成交。复权价出现负值/近零值（如前复权等差口径）"
+            f"或取整后为0时不可交易"
+        )
+        signal["_reject_reason"] = reason
+        msg = f"订单被拒绝 - 股票:{signal.get('code')}, 方向:{signal.get('action')}, 原因:{reason}"
+        logging.warning(msg)
+        if self.callback and self.config.run_mode != "backtest":
+            self.callback.on_order_error(SimpleNamespace(
+                stock_code=signal.get("code"),
+                error_id=-11,
+                error_msg=reason,
+                order_remark=signal.get("remark", "价格不大于0"),
+            ))
+        return False
 
     def _log_order_reject(self, signal: dict, reason: str):
         """记录订单拒绝日志
@@ -466,9 +535,9 @@ class KhTradeManager:
             slippage = tick_size * tick_count
             
             if direction == "buy":
-                return round(price + slippage, decimals)
+                return round_price(price + slippage, decimals)
             else:  # sell
-                return round(price - slippage, decimals)
+                return round_price(price - slippage, decimals)
                 
         elif slippage_type == "ratio":
             # 配置中的 ratio 表示买卖双边合计滑点，单边成交价各取一半。
@@ -476,11 +545,11 @@ class KhTradeManager:
             ratio = self.slippage["ratio"] / 2
             
             if direction == "buy":
-                return round(price * (1 + ratio), decimals)
+                return round_price(price * (1 + ratio), decimals)
             else:  # sell
-                return round(price * (1 - ratio), decimals)
+                return round_price(price * (1 - ratio), decimals)
         
-        return round(price, decimals)  # 如果没有设置滑点，返回原价格
+        return round_price(price, decimals)  # 如果没有设置滑点，返回原价格
 
     def calculate_commission(self, price, volume):
         """计算佣金"""
@@ -687,6 +756,11 @@ class KhTradeManager:
                     self._log_order_reject(signal, reason)
                     return False
 
+            # 复权价（如前复权等差口径）可能出现负价/近零价，或 0.004 取整成 0.00，
+            # 原先照常成交，产生荒谬收益和负总资产；委托价不大于 0 时拒单并计数。
+            if not self._price_is_tradable(signal.get("price")):
+                return self._reject_nonpositive_price(signal, signal.get("price"), "委托价")
+
             # 生成订单ID
             order_id = len(self.orders) + 1
 
@@ -712,7 +786,7 @@ class KhTradeManager:
                 # 限价单（含挂单限价、止损限价触发后）加滑点后的成交价封顶于限价
                 limit_cap = signal.get("_limit_price_cap")
                 if limit_cap and signal["volume"] > 0:
-                    capped_price = round(
+                    capped_price = round_price(
                         apply_limit_price_cap(actual_price, signal["action"], limit_cap), decimals
                     )
                     if capped_price != actual_price:
@@ -720,7 +794,11 @@ class KhTradeManager:
                         trade_cost = self._trade_cost_at_price(
                             actual_price, signal["volume"], signal["action"], signal["code"]
                         )
-            
+
+            # 滑点/封顶后的成交价不大于 0（如近零价卖出减滑点）同样拒单
+            if not self._price_is_tradable(actual_price):
+                return self._reject_nonpositive_price(signal, actual_price, "成交价（含滑点）")
+
             # 计算买入所需的总资金（包括交易成本）
             if signal["action"] == "buy":
                 required_cash = actual_price * signal["volume"] + trade_cost
@@ -778,9 +856,9 @@ class KhTradeManager:
                 "order_type": xtconstant.STOCK_BUY if signal["action"] == "buy" else xtconstant.STOCK_SELL,
                 "order_volume": signal["volume"],
                 "price_type": xtconstant.FIX_PRICE,  # 默认限价单
-                "price": round(signal["price"], decimals), # 委托价格使用信号中的价格
+                "price": round_price(signal["price"], decimals), # 委托价格使用信号中的价格
                 "traded_volume": signal["volume"],  # 回测假设全部成交
-                "traded_price": round(actual_price, decimals), # 成交价格使用计算出的实际价格
+                "traded_price": round_price(actual_price, decimals), # 成交价格使用计算出的实际价格
                 "order_status": xtconstant.ORDER_SUCCEEDED,  # 回测假设立即成交
                 "status_msg": signal.get("reason", "策略交易"),
                 "strategy_name": signal.get("strategy_name", "backtest"),
@@ -800,7 +878,7 @@ class KhTradeManager:
                 "order_type": order["order_type"],
                 "traded_id": f"T{order_id}",
                 "traded_time": order["order_time"],  # 使用相同的时间戳
-                "traded_price": round(actual_price, decimals),  # 使用考虑了滑点的实际价格
+                "traded_price": round_price(actual_price, decimals),  # 使用考虑了滑点的实际价格
                 "traded_volume": signal["volume"],
                 "traded_amount": round(actual_price * signal["volume"], decimals),  # 使用实际价格计算成交金额
                 "order_id": order_id,
@@ -832,13 +910,13 @@ class KhTradeManager:
                         "stock_code": signal["code"],
                         "volume": signal["volume"],
                         "can_use_volume": can_use_vol,
-                        "open_price": round(actual_price, decimals), # 记录开仓时的实际成交价
+                        "open_price": round_price(actual_price, decimals), # 记录开仓时的实际成交价
                         "market_value": round(actual_price * signal["volume"], decimals), # 初始市值
                         "frozen_volume": 0,
                         "on_road_volume": 0,
                         "yesterday_volume": 0,
-                        "avg_price": round(actual_price, decimals), # 初始持仓均价
-                        "current_price": round(actual_price, decimals), # 当前价格
+                        "avg_price": round_price(actual_price, decimals), # 初始持仓均价
+                        "current_price": round_price(actual_price, decimals), # 当前价格
                         "direction": xtconstant.DIRECTION_FLAG_LONG
                     }
                     # 新建仓位时触发持仓变动回调（回测模式跳过，数据已在 positions 中）
@@ -857,7 +935,7 @@ class KhTradeManager:
                         pos["can_use_volume"] += signal["volume"]  # T+0：买入即可卖出
                     # T+1模式下不增加can_use_volume，需等待框架在下一交易日更新
                     pos["market_value"] = round(pos["volume"] * actual_price, decimals) # 更新市值
-                    pos["current_price"] = round(actual_price, decimals) # 更新当前价
+                    pos["current_price"] = round_price(actual_price, decimals) # 更新当前价
                     
                     # 持仓数量变化时触发回调（回测模式跳过）
                     if pos["volume"] != old_volume and self.callback and self.config.run_mode != "backtest":
@@ -875,7 +953,7 @@ class KhTradeManager:
                 pos["volume"] -= signal["volume"]
                 pos["can_use_volume"] -= signal["volume"] # 可用数量减少
                 # pos["market_value"] = pos["volume"] * actual_price # 更新市值
-                pos["current_price"] = round(actual_price, decimals) # 更新当前价
+                pos["current_price"] = round_price(actual_price, decimals) # 更新当前价
                 
                 # 持仓数量变化时触发回调（回测模式跳过）
                 if pos["volume"] != old_volume and self.callback and self.config.run_mode != "backtest":

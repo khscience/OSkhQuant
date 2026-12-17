@@ -1,5 +1,11 @@
 import sys
 import os
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--tdx-worker":
+    from duckdb_storage.tdx_worker import main as _tdx_worker_main
+    raise SystemExit(_tdx_worker_main(sys.argv[2]))
+if __name__ == "__main__" and sys.argv[1:] == ["--tdx-worker-serve"]:  # 通达信常驻取数进程（打包版由导入窗口启动）
+    from duckdb_storage.tdx_worker import serve as _tdx_worker_serve
+    raise SystemExit(_tdx_worker_serve())
 import math
 from kh_stock_pools import DESKTOP_CODE_INDEX, desktop_pool_definitions
 from khPathUtils import (
@@ -1933,9 +1939,9 @@ class KhQuantGUI(QMainWindow):
         # 添加分隔符
         toolbar.addSeparator()
 
-        # 数据管理：浏览本地 DuckDB，用 BaoStock / Tushare 下载数据
+        # 数据管理：浏览本地 DuckDB，用 BaoStock / Tushare / tdx 本地客户端下载数据
         self.duckdb_viewer_action = toolbar.addAction("数据管理")
-        self.duckdb_viewer_action.setToolTip("打开 DuckDB 本地数据管理，用 BaoStock / Tushare 下载数据")
+        self.duckdb_viewer_action.setToolTip("打开 DuckDB 本地数据管理，用 BaoStock / Tushare / tdx 本地客户端下载数据")
         self.duckdb_viewer_action.triggered.connect(self.open_duckdb_viewer)
 
         # 添加分隔符
@@ -7622,7 +7628,7 @@ class DisclaimerDialog(QDialog):
 本系统只读取您本地 DuckDB 数据库里的行情数据进行回测。数据由您自己通过 BaoStock（免费）或 Tushare（需要账号与相应权限）下载，也可以自行导入；系统本身不生产任何原始数据。
 
 ■ 数据验证与检验机制
-本系统在运行过程中包含了数据有效性检验功能，会对本地数据进行基础的完整性和格式校验。但需要明确的是，这些检验仅为程序正常运行的技术保障，不能等同于对数据准确性的担保。市场数据的准确性和及时性完全取决于 BaoStock、Tushare 等数据提供方。
+本系统在运行过程中包含了数据有效性检验功能，会对本地数据进行基础的完整性和格式校验。但需要明确的是，这些检验仅为程序正常运行的技术保障，不能等同于对数据准确性的担保。市场数据的准确性和及时性完全取决于 BaoStock、Tushare、通达信等数据提供方。
 
 ■ 核心功能定位
 请注意，当前版本的"看海量化回测系统"是一款策略回测与研究平台，其核心功能是历史数据验证，当前官方版本不包含任何直接执行实盘交易的功能。
@@ -7630,7 +7636,7 @@ class DisclaimerDialog(QDialog):
 ■ 全面责任界定
 本系统作者的责任仅限于提供软件工具本身。使用本软件过程中遇到的任何问题，包括但不限于系统故障、数据错误、策略失效、操作失误、电脑故障等，均由用户自行承担全部责任。对于因以下原因导致的任何直接或间接损失，作者不承担任何形式的法律或经济责任：
 
-    • BaoStock、Tushare 等第三方数据服务的任何故障、错误、延迟、限流或数据偏差
+    • BaoStock、Tushare、通达信等第三方数据服务的任何故障、错误、延迟、限流或数据偏差
     • 网络连接问题、运营商服务中断等第三方因素
     • 用户自行修改代码以启用实盘交易功能后，所产生的一切后果（包括但不限于任何资金损失）
     • 本软件自身的任何漏洞、错误、兼容性问题或运行异常

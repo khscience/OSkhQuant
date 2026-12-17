@@ -20,8 +20,10 @@ if is_subprocess():
 import csv
 import time
 import threading
+import weakref
 import tempfile
 from datetime import date as datetime_date, datetime, timedelta
+from khTz import cn_now as _cn_now  # 行情相关的"当前/今天"统一按北京时间，与本机时区无关
 import pandas as pd
 import glob
 import numpy as np
@@ -33,6 +35,8 @@ import math
 
 from khPathUtils import get_stock_pool_read_dirs, get_stock_pool_path
 from security_type_utils import is_etf_code, is_listed_fund_code
+# 价格取整统一口径（先稳定 8 位小数再 ROUND_HALF_UP），与 khTrade/khFrame 共用
+from price_rounding import round_price as _kh_round_price
 
 # Tick 完整性协议与增量规划共用同一组默认值。导入放在模块级不会触发
 # xtquant/Qt；incremental.py 本身只依赖时间解析器，因而不会形成循环。
@@ -249,8 +253,8 @@ def _td_ensure_covered(date_yyyymmdd: str) -> bool:
         _td_load_csv()
 
     year_str = date_yyyymmdd[:4]
-    today_str = datetime.now().strftime("%Y%m%d")
-    current_year_str = datetime.now().strftime("%Y")
+    today_str = _cn_now().strftime("%Y%m%d")
+    current_year_str = _cn_now().strftime("%Y")
 
     if year_str not in _td_covered_years:
         return _td_fetch_year(int(year_str))
@@ -630,7 +634,8 @@ def round_price(
     """
     if decimals is None:
         decimals = get_price_decimals(data, stock_code)
-    return round(price, decimals)
+    # 统一用 price_rounding.round_price（先稳定 8 位小数再 ROUND_HALF_UP）
+    return _kh_round_price(price, decimals)
 
 def format_price(price: float, decimals: int = None, data: Dict = None) -> str:
     """根据精度设置格式化价格为字符串
@@ -649,7 +654,7 @@ def format_price(price: float, decimals: int = None, data: Dict = None) -> str:
 
 def is_trade_time() -> bool:
     """判断是否为交易时间"""
-    current = time.strftime("%H%M%S")
+    current = _cn_now().strftime("%H%M%S")  # 北京时间，与本机时区无关
     
     for start, end in _trading_periods:
         if start <= current <= end:
@@ -799,7 +804,7 @@ def is_trade_day(date_str: str = None, *, allow_weekday_fallback: bool = True) -
         bool: 是否为交易日
     """
     if date_str is None:
-        date_str = datetime.now().strftime("%Y-%m-%d")
+        date_str = _cn_now().strftime("%Y-%m-%d")
 
     try:
         # 标准化为 YYYYMMDD
@@ -1199,13 +1204,13 @@ def check_duckdb_data_integrity(
         raise ValueError("tick_max_age_days 不能为负数")
     if tick_max_span_days <= 0:
         raise ValueError("tick_max_span_days 必须大于 0")
-    current_now = now or datetime.now()
+    current_now = now or _cn_now()
     if isinstance(current_now, datetime):
         current_date = current_now.date()
     elif isinstance(current_now, datetime_date):
         current_date = current_now
     else:
-        current_now = datetime.now()
+        current_now = _cn_now()
         current_date = current_now.date()
 
     # 标准化日期格式
@@ -1967,7 +1972,7 @@ class KhQuTools:
             # 回测中以当前 bar 时间为截止，避免读到未来数据
             end_time = _kh_backtest_clock_str(fre_step)
         if end_time is None:
-            now = datetime.now()
+            now = _cn_now()
             if fre_step in ['1m', '5m', 'tick']:
                 end_time = now.strftime('%Y%m%d %H%M%S')
             else:
@@ -1994,7 +1999,7 @@ class KhQuTools:
         prices = data[stock_code][field]
         # 使用动态精度（ETF、LOF 等场内基金均为三位小数）
         decimals = 3 if is_listed_fund_code(stock_code) else 2
-        return round(prices.mean(), decimals)
+        return _kh_round_price(prices.mean(), decimals)
 
 
 def khMA(stock_code: str, period: int, field: str = 'close', fre_step: str = '1d', end_time: Optional[str] = None, fq: Optional[str] = None, data: Dict = None) -> float:
@@ -2024,7 +2029,7 @@ def khMA(stock_code: str, period: int, field: str = 'close', fre_step: str = '1d
         # 回测中以当前 bar 时间为截止，避免读到未来数据
         end_time = _kh_backtest_clock_str(fre_step)
     if end_time is None:
-        now = datetime.now()
+        now = _cn_now()
         if fre_step in ['1m', '5m', 'tick']:
             end_time = now.strftime('%Y%m%d %H%M%S')
         else:
@@ -2052,7 +2057,7 @@ def khMA(stock_code: str, period: int, field: str = 'close', fre_step: str = '1d
     prices = history_data[stock_code][field]
     # 优先从传入的data中获取精度设置，否则根据股票代码判断
     decimals = get_price_decimals(data, stock_code)
-    return round(prices.mean(), decimals)
+    return _kh_round_price(prices.mean(), decimals)
 
 
 def calculate_max_buy_volume(data: Dict, stock_code: str, price: float, cash_ratio: float = 1.0) -> int:
@@ -2091,8 +2096,8 @@ def calculate_max_buy_volume(data: Dict, stock_code: str, price: float, cash_rat
 
         # 获取价格精度设置
         decimals = get_price_decimals(data, stock_code)
-        # 对价格进行四舍五入处理
-        price = round(price, decimals)
+        # 对价格进行四舍五入处理（消浮点尾差后 ROUND_HALF_UP）
+        price = _kh_round_price(price, decimals)
 
         # 获取框架对象
         framework = data.get("__framework__", None)
@@ -2175,8 +2180,9 @@ def generate_signal(data: Dict, stock_code: str, price: float, ratio: float, act
     
     # 获取价格精度设置
     decimals = get_price_decimals(data, stock_code)
-    # 对价格进行四舍五入处理
-    price = round(price, decimals)
+    # 对价格进行四舍五入处理（消浮点尾差后 ROUND_HALF_UP，
+    # 避免 18.325 与 18.325000000000003 取成不同的分）
+    price = _kh_round_price(price, decimals)
 
     if action == "buy":
         # 判断ratio是否大于1，若大于1则表示买入股数
@@ -2236,8 +2242,12 @@ def generate_signal(data: Dict, stock_code: str, price: float, ratio: float, act
             available_volume = position_data.get("can_use_volume", position_data.get("volume", 0))
 
             if available_volume > 0:
-                # 计算要卖出的股数 (向下取整到100的倍数)
-                sell_volume = math.floor((available_volume * ratio) / 100) * 100
+                # 计算要卖出的股数 (向下取整到100的倍数)；
+                # 全部卖出连零股一起卖（零股只能一次性卖出；原先向下取整到整手，零股永远卖不掉）
+                if ratio >= 1:
+                    sell_volume = int(available_volume)
+                else:
+                    sell_volume = math.floor((available_volume * ratio) / 100) * 100
                 if sell_volume > 0:
                     signal = {
                         "code": stock_code,
@@ -3358,6 +3368,10 @@ def khDuckWrite(
 
         df = df.drop_duplicates(subset=["time"], keep="last")
 
+        # 零价防护：改写/插入原始价格列时拒绝 <=0 的值（NaN 放行），tick 不检查。
+        if period != "tick":
+            _check_khduck_write_prices(df, use_fields, stock_code, period)
+
         stock_db = manager.get_stock_db(stock_code)
         table_name = stock_db.PERIOD_TABLE_MAP.get(period)
         if not table_name:
@@ -3462,6 +3476,22 @@ def khDuckWrite(
                 _KHDB_CACHE.pop(key, None)
 
     return results
+
+
+def _check_khduck_write_prices(df, fields, stock_code, period):
+    """拒绝把 <=0 的原始价格写进 K 线表（open/high/low/close，不区分大小写；NaN 放行）。"""
+    price_fields = [f for f in fields if str(f).lower() in ("open", "high", "low", "close")]
+    if not price_fields:
+        return
+    values = df[price_fields].apply(pd.to_numeric, errors="coerce")
+    bad = values.le(0).any(axis=1)
+    if bad.any():
+        from duckdb_storage.data_quality import MarketDataQualityError
+        sample = ", ".join(str(t) for t in df.loc[bad, "time"].head(3))
+        raise MarketDataQualityError(
+            f"khDuckWrite {stock_code} {period} 数据质量校验失败: "
+            f"{int(bad.sum())} 条K线的原始价格<=0，未写入，样本时间: {sample}"
+        )
 
 
 def _check_khduck_write_fields(fields, period, allow_builtin_fields):
@@ -3589,6 +3619,18 @@ def clear_khDuckDB_cache():
         _KHDB_CACHE.clear()
     _KHDB_TS_CACHE.clear()
     logging.info("khDuckDB 缓存已清除")
+
+
+def clear_khHistory_framework_cache():
+    """只清 khHistory 的框架级内存缓存。
+
+    供动态分段切段时调用（khFrame._invalidate_khhistory_framework_cache 会优先调用本函数）。
+    不清回看观测值与统计，khDynamicLoader 的自适应预读仍依赖它们。
+    条目本身已做来源对象身份校验，切段时清理只是额外保险并尽早释放内存。
+    """
+    with _KHIST_CACHE_LOCK:
+        _KHIST_FRAMEWORK_CACHE.clear()
+        _KHIST_FRAMEWORK_FIRST_TIME_CACHE.clear()
 
 
 def clear_khHistory_cache():
@@ -3916,6 +3958,9 @@ def _khist_normalize_dividend_type(value):
 def _khist_framework_is_compatible(framework, period, dividend_type, perf_cfg):
     if framework is None:
         return False
+    # 自定义定时触发的整段加载只保留触发时点，不是连续 K 线，不能当 khHistory 数据源
+    if getattr(framework, "_historical_data_trigger_filtered", False) is True:
+        return False
     if str(perf_cfg.get("khhistory_memory_fastpath", True)).lower() in ("0", "false", "off", "none", "disabled"):
         return False
     try:
@@ -3955,6 +4000,51 @@ def _khist_convert_time_column(time_values):
     return coerce_market_time(time_values)
 
 
+def _khist_owner_ref(obj, callback=None):
+    """为缓存来源对象建立引用：可弱引用的用 weakref，None 记为 None，其他退化为强引用。"""
+    if obj is None:
+        return None
+    try:
+        return weakref.ref(obj, callback) if callback is not None else weakref.ref(obj)
+    except TypeError:
+        return lambda _obj=obj: _obj
+
+
+def _khist_make_owner_refs(cache, cache_key, entry, framework, source_df, raw_source_df):
+    """构造 (framework, source_df, raw_source_df) 的引用三元组。
+
+    source_df 释放时回调把本条目从 cache 中移除（仅当仍是同一条目），既防止 id 复用误命中，
+    也避免分段加载后旧段缓存长期占用内存。回调里不加锁（gc 可能在持锁时触发），dict.pop 本身原子。
+    """
+    entry_id = id(entry)
+
+    def _evict(_ref, _cache=cache, _key=cache_key, _entry_id=entry_id):
+        current = _cache.get(_key)
+        if current is not None and id(current) == _entry_id:
+            _cache.pop(_key, None)
+
+    return (
+        _khist_owner_ref(framework),
+        _khist_owner_ref(source_df, _evict),
+        _khist_owner_ref(raw_source_df),
+    )
+
+
+def _khist_cache_owner_matches(entry, framework, source_df, raw_source_df):
+    """命中缓存时校验来源对象仍是建缓存时的同一对象（is 比较），否则视为未命中。"""
+    refs = entry.get("_owner_refs") if isinstance(entry, dict) else None
+    if not refs or len(refs) != 3:
+        return False
+    for ref, obj in zip(refs, (framework, source_df, raw_source_df)):
+        if ref is None:
+            if obj is not None:
+                return False
+            continue
+        if ref() is not obj:
+            return False
+    return True
+
+
 def _khist_framework_entry(framework, stock_code, period, fields, fields_key, dividend_type, skip_paused):
     try:
         data_ref = getattr(framework, "historical_data_ref", {}) or {}
@@ -3969,7 +4059,9 @@ def _khist_framework_entry(framework, stock_code, period, fields, fields_key, di
             _khist_normalize_dividend_type(dividend_type), bool(skip_paused),
         )
         cached = _KHIST_FRAMEWORK_CACHE.get(cache_key)
-        if cached is not None:
+        # id() 只在对象存活期间唯一。动态分段加载替换 DataFrame 后，旧段释放、新段可能复用
+        # 同一地址，仅凭键会命中上一段的陈旧窗口。命中时再做身份校验。
+        if cached is not None and _khist_cache_owner_matches(cached, framework, source_df, raw_source_df):
             return cached
 
         price_fields = {"open", "high", "low", "close"}
@@ -4044,6 +4136,10 @@ def _khist_framework_entry(framework, stock_code, period, fields, fields_key, di
             "time_np": work["time"].values.astype("datetime64[ns]"),
             "bytes": int(work.memory_usage(deep=True).sum()),
         }
+        # 记录来源对象的弱引用，命中时校验身份；来源释放后自动淘汰条目。
+        entry["_owner_refs"] = _khist_make_owner_refs(
+            _KHIST_FRAMEWORK_CACHE, cache_key, entry, framework, source_df, raw_source_df
+        )
         with _KHIST_CACHE_LOCK:
             _KHIST_FRAMEWORK_CACHE[cache_key] = entry
         return entry
@@ -4060,8 +4156,10 @@ def _khist_framework_first_time_np(framework, stock_code):
             return None
         cache_key = (id(framework), id(source_df), stock_code)
         with _KHIST_CACHE_LOCK:
-            if cache_key in _KHIST_FRAMEWORK_FIRST_TIME_CACHE:
-                return _KHIST_FRAMEWORK_FIRST_TIME_CACHE[cache_key]
+            cached = _KHIST_FRAMEWORK_FIRST_TIME_CACHE.get(cache_key)
+        # 同 _khist_framework_entry，命中时校验来源 DataFrame 身份，防 id 复用。
+        if cached is not None and _khist_cache_owner_matches(cached, framework, source_df, None):
+            return cached["first_time"]
 
         time_field = (getattr(framework, "time_field_cache", {}) or {}).get(stock_code)
         if time_field == "__index__":
@@ -4077,8 +4175,12 @@ def _khist_framework_first_time_np(framework, stock_code):
         first_time = None
         if len(converted) and not pd.isna(converted.iloc[0]):
             first_time = pd.Timestamp(converted.iloc[0]).to_datetime64()
+        first_entry = {"first_time": first_time}
+        first_entry["_owner_refs"] = _khist_make_owner_refs(
+            _KHIST_FRAMEWORK_FIRST_TIME_CACHE, cache_key, first_entry, framework, source_df, None
+        )
         with _KHIST_CACHE_LOCK:
-            _KHIST_FRAMEWORK_FIRST_TIME_CACHE[cache_key] = first_time
+            _KHIST_FRAMEWORK_FIRST_TIME_CACHE[cache_key] = first_entry
         return first_time
     except Exception:
         return None
@@ -4524,10 +4626,14 @@ def khDuckDB(
             if fields_list is not None:
                 query_fields = fields_list.copy()
                 if dividend_type != 'none' and period != 'tick':
-                    for af in [f'open_{dividend_type}', f'high_{dividend_type}',
-                               f'low_{dividend_type}', f'close_{dividend_type}']:
-                        if af not in query_fields:
-                            query_fields.append(af)
+                    # 旧逻辑只追加 *_{dividend_type} 列，ratio 列不完整时缺少 *_front/*_back 回退列，
+                    # 最终静默返回不复权原价。改用与框架主读取路径（xtdata_adapter.get_market_data_ex）
+                    # 相同的取列规则：ratio 口径同时查 ratio 与普通复权列。输出仍只保留用户请求的字段。
+                    try:
+                        from duckdb_storage.xtdata_adapter import _build_dividend_query_fields
+                        query_fields = _build_dividend_query_fields(fields_list, dividend_type)
+                    except Exception:
+                        query_fields = None  # 取不到助手时读全部列，与 fields=None 同路径
 
             # 缓存模式下不传 end_time，一次性加载全量数据；
             # 后续所有 end_time 过滤均在内存中完成，无需再次查 DB。
@@ -4637,7 +4743,7 @@ def khHistory(symbol_list, fields, bar_count, fre_step, current_time=None, skip_
         current_time = _kh_backtest_clock_str(fre_step)
     if current_time is None:
         # 如果没有指定时间，使用当前时间
-        current_datetime = datetime.now()
+        current_datetime = _cn_now()
         current_date_str = current_datetime.strftime('%Y%m%d')
     else:
         # 解析输入的时间格式
@@ -4821,13 +4927,57 @@ def khHistory(symbol_list, fields, bar_count, fre_step, current_time=None, skip_
             with _KHIST_CACHE_LOCK:
                 _KHIST_STATS["fallback_reads"] += 1
 
-        data = data_source_mgr.get_market_data_ex(
-            field_list=['time'] + fields, stock_list=stocks_to_load,
-            period=period, start_time=query_start_time, end_time=query_end_time,
-            count=-1, dividend_type=dividend_type,
-            fill_data=True,
-        )
-        
+        def _fetch_history_batch(codes):
+            return data_source_mgr.get_market_data_ex(
+                field_list=['time'] + fields, stock_list=codes,
+                period=period, start_time=query_start_time, end_time=query_end_time,
+                count=-1, dividend_type=dividend_type,
+                fill_data=True,
+            )
+
+        # 批量读取异常（如某只 .db 被其他进程占用）不再整批丢弃。
+        # 刚因文件被占用读失败的股票在退避期内直接返回空，不再每根 bar 都整批读一次再逐股重读；
+        # 先整批读，失败时逐股重读，只有失败的那只跳过（记入 duckdb_lock_skipped 并告警），
+        # 已命中缓存与读取成功的股票照常返回。用户停止仍直接抛出。
+        backing_off = [c for c in stocks_to_load if _khist_lock_backoff_active(framework, c, period)]
+        if backing_off:
+            for code_off in backing_off:
+                result[code_off] = _khist_empty_result(requested_columns, perf_cfg)
+            backing_off_set = set(backing_off)
+            stocks_to_load = [c for c in stocks_to_load if c not in backing_off_set]
+            if not stocks_to_load:
+                return result
+        try:
+            data = _fetch_history_batch(stocks_to_load)
+        except Exception as batch_error:
+            if _khist_must_propagate_error(batch_error):
+                raise
+            data = {}
+            if len(stocks_to_load) == 1:
+                _khist_record_stock_read_failure(
+                    framework, stocks_to_load[0], period, batch_error, current_time
+                )
+            else:
+                for one_code in stocks_to_load:
+                    try:
+                        one_data = _fetch_history_batch([one_code])
+                    except Exception as one_error:
+                        if _khist_must_propagate_error(one_error):
+                            raise
+                        _khist_record_stock_read_failure(
+                            framework, one_code, period, one_error, current_time
+                        )
+                        continue
+                    if one_data:
+                        data.update(one_data)
+            failed_codes = [code for code in stocks_to_load if code not in data]
+            for failed_code in failed_codes:
+                # 读取失败的股票返回空表且不写缓存，下一次调用会重新尝试读取
+                result[failed_code] = _khist_empty_result(requested_columns, perf_cfg)
+            stocks_to_load = [code for code in stocks_to_load if code in data]
+            if not stocks_to_load:
+                return result
+
         if not data:
             logging.warning(
                 "khHistory 未获取到任何数据: 股票=%s 周期=%s 字段=%s 复权=%s 当前时间=%s",
@@ -4836,8 +4986,9 @@ def khHistory(symbol_list, fields, bar_count, fre_step, current_time=None, skip_
             return result
         
         # ── 处理每只需加载股票的数据 ─────────────────────────────────────────────
-        try:
-            for stock_code in stocks_to_load:
+        # 单只股票处理异常只影响该股票，不再 return {} 丢弃整批结果。
+        for stock_code in stocks_to_load:
+            try:
                 if stock_code not in data:
                     _warn_kh_history_missing_once(
                         stock_code, period, fields, dividend_type,
@@ -4987,22 +5138,124 @@ def khHistory(symbol_list, fields, bar_count, fre_step, current_time=None, skip_
                         stock_data = stock_data.tail(bar_count).reset_index(drop=True)
                     result[stock_code] = stock_data
 
-        except Exception as e:
-            if isinstance(e, RuntimeError) and "用户因 khHistory 缺少历史数据停止回测" in str(e):
-                raise
-            print(f"处理股票数据时出错: {str(e)}")
-            import traceback
-            traceback.print_exc()
-            return {}
+            except Exception as e:
+                if _khist_must_propagate_error(e):
+                    raise
+                print(f"处理股票数据时出错: {stock_code} {str(e)}")
+                import traceback
+                traceback.print_exc()
+                result[stock_code] = _khist_empty_result(requested_columns, perf_cfg)
     except Exception as e:
-        if isinstance(e, RuntimeError) and "用户因 khHistory 缺少历史数据停止回测" in str(e):
+        if _khist_must_propagate_error(e):
             raise
         print(f"获取历史数据时出错: {str(e)}")
         import traceback
         traceback.print_exc()
-        return {}
-    
+        # 保留已命中缓存/已处理成功的股票，不再整批返回 {}
+        return result
+
     return result
+
+
+def _khist_must_propagate_error(error) -> bool:
+    """khHistory 中必须向上抛出、不能被逐股隔离吞掉的异常。"""
+    if isinstance(error, RuntimeError) and (
+        "用户因 khHistory 缺少历史数据停止回测" in str(error)
+        or "用户停止回测" in str(error)
+    ):
+        return True
+    return False
+
+
+_KHIST_LOCK_BACKOFF_SECONDS = 300.0
+_KHIST_LOCK_BACKOFF_GLOBAL = {}
+
+
+def _khist_lock_backoff_store(framework):
+    if framework is not None:
+        store = getattr(framework, "_khhistory_lock_backoff", None)
+        if isinstance(store, dict):
+            return store
+        store = {}
+        try:
+            setattr(framework, "_khhistory_lock_backoff", store)
+            return store
+        except Exception:
+            pass
+    return _KHIST_LOCK_BACKOFF_GLOBAL
+
+
+def _khist_lock_backoff_active(framework, stock_code, period):
+    store = _khist_lock_backoff_store(framework)
+    until = store.get((stock_code, str(period)))
+    if until is None:
+        return False
+    if time.monotonic() < until:
+        return True
+    store.pop((stock_code, str(period)), None)
+    return False
+
+
+def _khist_record_stock_read_failure(framework, stock_code, period, error, current_time=None):
+    """记录 khHistory 单只股票读取失败。
+
+    数据库文件占用（锁冲突）计入框架的 duckdb_lock_skipped（同一股票+周期只计一次），
+    使 summary 的 duckdb_lock_skipped_count 如实反映，并在 5 分钟内不再重试该股；
+    其他错误只告警。两者都只告警一次。
+    """
+    parse_lock = None
+    try:
+        from duckdb_storage.lock_retry import is_duckdb_lock_error, parse_duckdb_lock_error
+        is_lock = is_duckdb_lock_error(error)
+        parse_lock = parse_duckdb_lock_error
+    except Exception:
+        is_lock = False
+    warn_key = ("__read_failure__", stock_code, period, "lock" if is_lock else type(error).__name__)
+    with _KHIST_CACHE_LOCK:
+        first_time = warn_key not in _KHIST_MISSING_WARNED
+        _KHIST_MISSING_WARNED.add(warn_key)
+    if is_lock:
+        _khist_lock_backoff_store(framework)[(stock_code, str(period))] = (
+            time.monotonic() + _KHIST_LOCK_BACKOFF_SECONDS
+        )
+    if is_lock and framework is not None:
+        skipped = getattr(framework, "_duckdb_lock_skipped", None)
+        if isinstance(skipped, list):
+            seen = getattr(framework, "_khhistory_lock_skip_keys", None)
+            if not isinstance(seen, set):
+                seen = set()
+                try:
+                    setattr(framework, "_khhistory_lock_skip_keys", seen)
+                except Exception:
+                    pass
+            key = (stock_code, period)
+            # 主加载已记过同一股票+周期的不再重复计数
+            for item in skipped:
+                if isinstance(item, dict) and (item.get("stock"), item.get("period")) == key:
+                    seen.add(key)
+                    break
+            if key not in seen:
+                seen.add(key)
+                try:
+                    info = parse_lock(
+                        error, stock_code=stock_code, period=period,
+                        operation="khHistory read", attempts=0,
+                    )
+                except Exception:
+                    info = {"stock": stock_code, "period": period,
+                            "operation": "khHistory read", "error": str(error)}
+                skipped.append(info)
+    if first_time:
+        if is_lock:
+            logging.warning(
+                "khHistory 读取 %s %s 时数据库文件被占用，本次调用跳过该股票（返回空数据，其他股票照常返回）: %s",
+                stock_code, period, error,
+            )
+        else:
+            logging.warning(
+                "khHistory 读取 %s %s 失败，本次调用跳过该股票（返回空数据，其他股票照常返回）: %s",
+                stock_code, period, error,
+            )
 
 
 def khKline(
@@ -5109,8 +5362,11 @@ def khKline(
     if end_time is None:
         # 回测中以当前 bar 时间为截止，避免读到未来数据
         end_time = _kh_backtest_clock_str(period)
+    # 区分实时语义（未传 end_time 且不在回测中，数据源当天日线是盘中快照）
+    # 与历史时点语义（库里的当天日线是收盘后完整的一根，时点早于收盘时属于未来数据）。
+    kline_live_now = end_time is None
     if end_time is None:
-        target_datetime = datetime.now()
+        target_datetime = _cn_now()
     else:
         end_time = end_time.strip()
         # 尝试解析不同格式(按精确度从高到低尝试)
@@ -5155,7 +5411,8 @@ def khKline(
             # 天周期
             result = _get_day_kline(
                 stock_codes, period_num, bar_count, fields,
-                target_datetime, dividend_type, force_download, data_source_mgr
+                target_datetime, dividend_type, force_download, data_source_mgr,
+                daily_cutoff_date=_kline_daily_cutoff_date(target_datetime, kline_live_now),
             )
         else:
             raise ValueError(f"不支持的周期单位: {period_unit}")
@@ -5298,7 +5555,18 @@ def _process_930_data(df: pd.DataFrame, fields: List[str]) -> pd.DataFrame:
             # 将09:30的开盘价赋给09:31
             if 'open' in fields and 'open' in date_df.columns:
                 date_df.loc[idx_931, 'open'] = date_df.loc[idx_930, 'open']
-            
+
+            # 09:30 的价格也要并进 09:31 的最高/最低，否则开盘价低于 09:31 最低价时
+            # 聚合出的 15m/30m/60m 首根 K 线会出现 low > open
+            for col, pick in (('high', max), ('low', min)):
+                if col in date_df.columns:
+                    vals = [date_df.loc[idx_931, col], date_df.loc[idx_930, col]]
+                    if 'open' in date_df.columns:
+                        vals.append(date_df.loc[idx_931, 'open'])
+                    vals = [v for v in vals if pd.notna(v)]
+                    if vals:
+                        date_df.loc[idx_931, col] = pick(vals)
+
             # 将09:30的成交量累加到09:31
             if 'volume' in fields and 'volume' in date_df.columns:
                 date_df.loc[idx_931, 'volume'] = date_df.loc[idx_930, 'volume'] + date_df.loc[idx_931, 'volume']
@@ -5632,6 +5900,25 @@ def _get_hour_kline(
     return result
 
 
+def _kline_daily_cutoff_date(target_datetime, live_now: bool = False):
+    """返回 khKline 日线（及多日周期）可包含的最后一个交易日期。
+
+    库里的当天日线是收盘后才完整的一根。回测/指定时点早于当日收盘（15:00）时，
+    当天日线属于未来数据，只能用到前一日；以下情形仍包含当天（保持原行为）：
+    - 实时语义（live_now）：数据源返回的当天日线本身是截至此刻的盘中快照；
+    - 时点 >= 15:00：已收盘（盘后回调 khPostMarket 等）；
+    - 时点恰为 00:00:00：只给了日期的 end_time（'YYYYMMDD'），或日线回测当根 bar 回调——
+      该回调里 data 字典本来就给出当天收盘价，khKline 与之一致。
+    """
+    target_date = target_datetime.date()
+    if live_now:
+        return target_date
+    clock = target_datetime.time()
+    if clock.hour >= 15 or (clock.hour == 0 and clock.minute == 0 and clock.second == 0):
+        return target_date
+    return target_date - timedelta(days=1)
+
+
 def _get_day_kline(
     stock_codes: List[str],
     period_days: int,
@@ -5640,13 +5927,21 @@ def _get_day_kline(
     target_datetime: datetime,
     dividend_type: str,
     force_download: bool,
-    data_source_mgr=None
+    data_source_mgr=None,
+    daily_cutoff_date=None,
 ) -> Dict[str, pd.DataFrame]:
-    """获取天级别的K线数据，支持年对齐"""
+    """获取天级别的K线数据，支持年对齐
+
+    daily_cutoff_date: 可包含的最后一个交易日期（见 _kline_daily_cutoff_date）；
+    None 时沿用旧口径（包含 target_datetime 当天）。
+    """
     import pandas as pd
     from datetime import datetime, timedelta
-    
+
     result = {}
+    # 按时点而不是按日期截止，盘前/盘中不返回当天完整日线
+    if daily_cutoff_date is None:
+        daily_cutoff_date = target_datetime.date()
     
     if period_days == 1:
         # 1日线直接获取
@@ -5685,8 +5980,8 @@ def _get_day_kline(
                 continue
             
             # 筛选到目标时间（对于日线，包含当天）
-            target_date = target_datetime.date()
-            df = df[df['time'].dt.date <= target_date].copy()
+            # 仅当当天已收盘/日线当根回调时包含当天，见 daily_cutoff_date
+            df = df[df['time'].dt.date <= daily_cutoff_date].copy()
             
             # 排序
             df = df.sort_values('time').reset_index(drop=True)
@@ -5758,8 +6053,8 @@ def _get_day_kline(
                 continue
             
             # 筛选到目标时间
-            target_date = target_datetime.date()
-            df = df[df['time'].dt.date <= target_date].copy()
+            # 仅当当天已收盘/日线当根回调时包含当天，见 daily_cutoff_date
+            df = df[df['time'].dt.date <= daily_cutoff_date].copy()
             
             if df.empty:
                 result[stock_code] = pd.DataFrame()

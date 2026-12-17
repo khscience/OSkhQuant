@@ -36,7 +36,9 @@ _data_root: Optional[str] = None
 _manager: Optional[DuckDBManager] = None
 _MAX_BACKTEST_CONNECTIONS = int(os.environ.get("KH_DUCKDB_MAX_CONNECTIONS", "600"))
 _BATCH_READ_WORKERS = int(os.environ.get("KH_DUCKDB_BATCH_READ_WORKERS", "1"))
-_LOCAL_TZ_OFFSET_SECONDS = int((datetime.datetime.now().astimezone().utcoffset() or datetime.timedelta()).total_seconds())
+# 库内 naive 时间按北京时间（UTC+8）换算为时间戳，不再取本机时区
+# （本机不在 UTC+8 或打包版不认 TZ 变量时，分钟/tick 回测整体偏移）。名称保留以兼容调用方。
+from khTz import CN_UTC_OFFSET_SECONDS as _LOCAL_TZ_OFFSET_SECONDS
 _FRAMEWORK_RAW_PREFIX = "__kh_raw_"
 
 
@@ -223,7 +225,7 @@ def _datetime_to_timestamp_ms(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _datetime_to_framework_seconds(df: pd.DataFrame) -> pd.DataFrame:
-    """Convert naive DuckDB timestamps to local-epoch seconds for framework internals."""
+    """Convert naive DuckDB timestamps (Beijing wall clock) to epoch seconds for framework internals."""
     if df is None or df.empty or 'time' not in df.columns:
         return df
 

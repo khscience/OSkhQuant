@@ -23,6 +23,7 @@ import pytest
 
 import khFrame
 from khFrame import CustomTimeTrigger, KhQuantFramework
+from khTz import cn_timestamp  # 行情时间按北京时间换算，与本机时区无关
 
 CODE = "000001.SZ"
 BENCH = "000300.SH"
@@ -30,11 +31,11 @@ DAYS = ["2024-01-02", "2024-01-03", "2024-01-04"]
 
 
 def _ms(day, hms):
-    return int(datetime.datetime.strptime(f"{day} {hms}", "%Y-%m-%d %H:%M:%S").timestamp() * 1000)
+    return int(cn_timestamp(datetime.datetime.strptime(f"{day} {hms}", "%Y-%m-%d %H:%M:%S")) * 1000)
 
 
 def _ms_f(day, hms, frac):
-    return int((datetime.datetime.strptime(f"{day} {hms}", "%Y-%m-%d %H:%M:%S").timestamp() + frac) * 1000)
+    return int((cn_timestamp(datetime.datetime.strptime(f"{day} {hms}", "%Y-%m-%d %H:%M:%S")) + frac) * 1000)
 
 
 class FakeTools:

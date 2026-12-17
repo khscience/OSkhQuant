@@ -215,7 +215,15 @@ def _source_signature(data_root: str, stock_list: List[str]) -> str:
         path = _stock_db_path(data_root, code)
         try:
             stat = path.stat()
-            payload = f"{code}|1|{stat.st_size}|{stat.st_mtime_ns}\n"
+            payload = f"{code}|1|{stat.st_size}|{stat.st_mtime_ns}"
+            # 未 checkpoint 的改动只在 .db.wal 里，只读打开会回放；把 .wal 也算进来，
+            # 否则这类改动后缓存包仍判命中、读到旧价格。没有 .wal 时签名与旧版相同
+            try:
+                wst = Path(str(path) + ".wal").stat()
+                payload += f"|wal|{wst.st_size}|{wst.st_mtime_ns}"
+            except OSError:
+                pass
+            payload += "\n"
         except OSError:
             payload = f"{code}|0|0|0\n"
         h.update(payload.encode("utf-8", errors="ignore"))

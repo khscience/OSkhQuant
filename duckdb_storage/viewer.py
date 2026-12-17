@@ -2,10 +2,11 @@
 """
 DuckDB数据查看器 - 图形界面
 
-提供数据浏览、查询、统计，以及从 BaoStock / Tushare 下载导入数据功能
+提供数据浏览、查询、统计，以及从 BaoStock / Tushare / tdx 本地客户端下载导入数据功能
 """
 
 import os
+import re
 import sys
 import json
 import logging
@@ -104,6 +105,10 @@ def _resolve_preset_stock_pool_file(filename: str, legacy_dirs=()) -> Optional[s
 def _normalize_market_security_code(code: str) -> str:
     """统一数据管理各导入窗口的证券代码市场后缀规则。"""
     raw = str(code or "").strip().upper()
+    # 前缀写法 SH600000 / SZ.000001 也认，转成 600000.SH
+    prefixed = re.match(r"^(SH|SZ|BJ)\.?(\d{6})$", raw)
+    if prefixed:
+        return f"{prefixed.group(2)}.{prefixed.group(1)}"
     numeric_code, explicit_market = split_security_code(raw)
     if explicit_market and numeric_code:
         return f"{numeric_code}.{explicit_market}"
@@ -488,6 +493,7 @@ class DuckDBViewer(QMainWindow):
         self.current_period = '1d'
         self.baostock_import_dialog = None  # 保存导入对话框引用
         self.tushare_import_dialog = None
+        self.tdx_import_dialog = None  # 通达信客户端导入（写库前释放本窗口的连接）
         self._pending_close_after_tushare_stop = False
         self._pending_import_dialogs_to_close = set()
         self._viewer_closing = False
@@ -1092,6 +1098,12 @@ class DuckDBViewer(QMainWindow):
         tushare_action.triggered.connect(self.show_tushare_import_dialog)
         toolbar.addAction(tushare_action)
 
+        tdx_action = QAction("tdx数据导入", self)
+        tdx_action.setObjectName("tdx_import_action")
+        tdx_action.setToolTip("从本机已启动并登录的通达信（tdx）客户端导入日线、1分钟、5分钟行情（官方 tqcenter 接口，免费）")
+        tdx_action.triggered.connect(self.show_tdx_import_dialog)
+        toolbar.addAction(tdx_action)
+
         toolbar.addSeparator()
 
         # 占用诊断是数据库报错后的首要排查入口，放在维护区首位并保持醒目。
@@ -1592,6 +1604,7 @@ class DuckDBViewer(QMainWindow):
         dialog_attrs = (
             "baostock_import_dialog",
             "tushare_import_dialog",
+            "tdx_import_dialog",
         )
         if any(getattr(self, name, None) is not None for name in dialog_attrs):
             return
@@ -2452,6 +2465,7 @@ class DuckDBViewer(QMainWindow):
         for attr_name, display_name in (
             ("baostock_import_dialog", "BaoStock 导入"),
             ("tushare_import_dialog", "Tushare 导入"),
+            ("tdx_import_dialog", "tdx导入"),
         ):
             try:
                 if getattr(self, attr_name, None) is not None:
@@ -2692,6 +2706,64 @@ class DuckDBViewer(QMainWindow):
             self.tushare_import_dialog.apply_ui_scale(get_ui_font_scale())
         self.tushare_import_dialog.show()
 
+    def show_tdx_import_dialog(self):
+        """通达信客户端导入：窗口自己管理写库，开始导入前本窗口释放连接并锁住浏览，结束后恢复只读。"""
+        dialog = getattr(self, "tdx_import_dialog", None)
+        if dialog is not None:
+            try:
+                dialog.show()
+                dialog.raise_()
+                dialog.activateWindow()
+                return
+            except RuntimeError:
+                self.tdx_import_dialog = None
+        from duckdb_storage.tdx_dialog import TdxImportDialog
+        self.tdx_import_dialog = TdxImportDialog(self.data_root, self)
+        self.tdx_import_dialog.destroyed.connect(
+            lambda _obj=None, owner=self:
+            _dispatch_import_dialog_destroyed(owner, "tdx_import_dialog")
+        )
+        self.tdx_import_dialog.show()
+
+    def _prepare_tdx_import(self, root):
+        """开始写库前：其他导入或查询在用连接时不开始；否则关闭本窗口连接并锁住浏览。"""
+        blockers = [name for name in self._local_database_release_blockers() if name != "tdx导入"]
+        for window in QApplication.topLevelWidgets():
+            if isinstance(window, DuckDBViewer) and window is not self and window.manager is not None:
+                if os.path.normcase(os.path.abspath(window.data_root or '.')) == os.path.normcase(os.path.abspath(root)):
+                    blockers.append("同目录的另一个数据管理窗口")
+        if blockers:
+            QMessageBox.warning(self, "暂不能开始导入", "请先结束或关闭：" + "、".join(blockers))
+            return False
+        self._close_current_manager(skip_checkpoint=True)
+        DuckDBManager.close_instances(root)
+        widgets = [self.centralWidget(), *self.findChildren(QToolBar)]
+        self._tdx_disabled_widgets = widgets
+        self._tdx_enabled_states = [widget.isEnabled() for widget in widgets]
+        for widget in widgets:
+            widget.setEnabled(False)
+        return True
+
+    def _finish_tdx_import(self, root):
+        for widget, enabled in zip(getattr(self, "_tdx_disabled_widgets", []),
+                                   getattr(self, "_tdx_enabled_states", [])):
+            try:
+                widget.setEnabled(enabled)
+            except RuntimeError:
+                pass
+        self._tdx_disabled_widgets = []
+        if self._viewer_closing:
+            return
+        if self.data_root and os.path.isdir(self.data_root):
+            try:
+                self._open_manager(self.data_root, read_only=True)
+                self.refresh_stock_list()
+            except Exception as exc:
+                self.manager = None
+                self.statusBar.showMessage(f"tdx导入已结束；恢复只读浏览失败，可稍后刷新：{exc}")
+                return
+        self.statusBar.showMessage(f"tdx导入已结束，保存目录：{root}")
+
 
     def closeEvent(self, event):
         """窗口关闭事件"""
@@ -2713,6 +2785,7 @@ class DuckDBViewer(QMainWindow):
         for attr_name, display_name in (
             ("baostock_import_dialog", "BaoStock"),
             ("tushare_import_dialog", "Tushare"),
+            ("tdx_import_dialog", "tdx"),
         ):
             dialog = getattr(self, attr_name, None)
             if dialog is None:
@@ -5231,12 +5304,12 @@ class BaoStockImportDialog(QDialog):
             if file_path and os.path.exists(file_path):
                 stocks = self._read_stock_file(file_path)
         elif self.manual_radio.isChecked():
-            text = self.manual_edit.toPlainText().strip()
-            for line in text.split('\n'):
-                code = line.strip()
-                if code:
-                    normalized_code = self._normalize_stock_code_with_market(code)
-                    stocks.append(normalized_code)
+            # 手动输入：补全市场后缀后逐个校验格式，不合格整批不开始
+            from duckdb_storage import import_dialog_common as common
+            stocks = common.check_manual_codes([
+                self._normalize_stock_code_with_market(code)
+                for code in common.split_manual_codes(self.manual_edit.toPlainText())
+            ])
         return list(set(stocks))
 
     def get_indicator_stock_list(self) -> List[str]:
@@ -5273,12 +5346,11 @@ class BaoStockImportDialog(QDialog):
             if file_path and os.path.exists(file_path):
                 stocks = self._read_stock_file(file_path)
         elif self.indicator_manual_radio.isChecked():
-            text = self.indicator_manual_edit.toPlainText().strip()
-            for line in text.split('\n'):
-                code = line.strip()
-                if code:
-                    normalized_code = self._normalize_stock_code_with_market(code)
-                    stocks.append(normalized_code)
+            from duckdb_storage import import_dialog_common as common
+            stocks = common.check_manual_codes([
+                self._normalize_stock_code_with_market(code)
+                for code in common.split_manual_codes(self.indicator_manual_edit.toPlainText())
+            ])
         return list(set(stocks))
 
     def get_periods_config(self) -> Dict[str, dict]:
@@ -5327,7 +5399,13 @@ class BaoStockImportDialog(QDialog):
                     "无法导入baostock模块，请先安装BaoStock。\n\n安装命令：pip install baostock"
                 )
                 return
-            stocks = self.get_stock_list()
+            try:
+                stocks = self.get_stock_list()
+            except ValueError as exc:  # 手动输入的代码格式不对（InvalidManualCodes）
+                QMessageBox.warning(self, "股票代码有误", str(exc))
+                self.start_btn.setEnabled(True)
+                self.stop_btn.setEnabled(False)
+                return
             if not stocks:
                 QMessageBox.warning(self, "提示", "请选择要导入的股票")
                 self.start_btn.setEnabled(True)
@@ -5439,7 +5517,13 @@ class BaoStockImportDialog(QDialog):
                     "无法导入baostock模块，请先安装BaoStock。\n\n安装命令：pip install baostock"
                 )
                 return
-            stocks = self.get_indicator_stock_list()
+            try:
+                stocks = self.get_indicator_stock_list()
+            except ValueError as exc:
+                QMessageBox.warning(self, "股票代码有误", str(exc))
+                self.indicator_start_btn.setEnabled(True)
+                self.indicator_stop_btn.setEnabled(False)
+                return
             if not stocks:
                 QMessageBox.warning(self, "提示", "请选择要导入的股票")
                 self.indicator_start_btn.setEnabled(True)
@@ -6740,11 +6824,11 @@ class TushareImportDialog(QDialog):
                 return []
 
         elif self.manual_radio.isChecked():
-            text = self.manual_edit.toPlainText().strip()
-            for line in text.split('\n'):
-                code = line.strip()
-                if code:
-                    stocks.append(self._normalize_stock_code_with_market(code))
+            from duckdb_storage import import_dialog_common as common
+            stocks = common.check_manual_codes([
+                self._normalize_stock_code_with_market(code)
+                for code in common.split_manual_codes(self.manual_edit.toPlainText())
+            ])
 
         return list(set(stocks))
 
@@ -6815,7 +6899,13 @@ class TushareImportDialog(QDialog):
             return
 
         # 校验股票列表
-        stock_list = self.get_stock_list()
+        try:
+            stock_list = self.get_stock_list()
+        except ValueError as exc:  # 手动输入的代码格式不对
+            QMessageBox.warning(self, "股票代码有误", str(exc))
+            self.start_btn.setEnabled(True)
+            self.stop_btn.setEnabled(False)
+            return
         if not stock_list:
             QMessageBox.warning(self, "错误", "股票列表为空，请至少选择或输入一只股票。")
             self.start_btn.setEnabled(True)

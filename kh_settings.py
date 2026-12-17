@@ -51,6 +51,8 @@ DEFAULTS = {
     "tushare_use_proxy": False,
     "tushare_proxy_url": "",
     "baostock_enabled": False,
+    # 通达信客户端导入：通达信安装目录（含 PYPlugins）。留空时导入窗口自动识别正在运行的客户端
+    "tdx_client_path": "",
     "risk_free_rate": 0.03,
     "volume_limit_enabled": False,
     "participation_rate": 0.1,

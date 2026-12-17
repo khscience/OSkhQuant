@@ -68,3 +68,14 @@ def _isolate_qsettings(tmp_path_factory, monkeypatch):
             monkeypatch.setattr(module, "QSettings", _ISOLATED_QSETTINGS)
     yield
     real.setDefaultFormat(previous_format)
+
+
+@pytest.fixture()
+def tmp_settings(tmp_path, monkeypatch):
+    """把开源版设置文件（kh_settings）重定向到 tmp_path/.khquant_os，不碰真实用户设置。"""
+    import kh_settings
+
+    settings_dir = str(tmp_path / ".khquant_os")
+    monkeypatch.setattr(kh_settings, "SETTINGS_DIR", settings_dir)
+    monkeypatch.setattr(kh_settings, "SETTINGS_FILE", os.path.join(settings_dir, "settings.json"))
+    return tmp_path
