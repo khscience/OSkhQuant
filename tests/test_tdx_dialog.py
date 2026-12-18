@@ -50,7 +50,7 @@ def until(predicate):
 def test_ui_defaults_and_data_root_from_manager(dialog, tmp_path):
     opts = dialog.build_options()
     assert set(opts['periods']) <= {'1d', '1m', '5m'}
-    assert opts['adjustments'] == ['none']
+    assert opts['adjustments'] == ['none', 'front']  # 前复权默认勾上（回测默认用前复权）
     assert opts['mode'] == 'client'
     # 写入数据管理器当前目录（软件设置里的数据目录）；客户端目录取自软件设置，也可以在窗口里改
     assert opts['data_root'] == str(tmp_path / 'isolated')
@@ -80,6 +80,8 @@ def test_fresh_dialog_defaults(tmp_path, tmp_settings):
     assert item.period_checks['1d'].isChecked()
     assert not item.period_checks['1m'].isChecked() and not item.period_checks['5m'].isChecked()
     assert item.benchmark_check.isChecked() and item.refresh_combo.currentData() == 'auto'
+    # 2026-12-18 沙盒验收：只导原始价时，默认前复权回测会被完整性检查拦下，所以前复权默认勾上
+    assert item.adjustment_checks['front'].isChecked() and not item.adjustment_checks['back'].isChecked()
     assert item.root_edit.text() == str(tmp_path / 'main')  # 数据管理器当前目录
     item.close()
 
@@ -98,6 +100,8 @@ def test_periods_with_different_ranges_become_separate_plans_with_one_benchmark(
 
 
 def test_ui_requires_at_least_one_period_and_passes_adjustments(dialog):
+    dialog.adjustment_checks['front'].setChecked(False)
+    assert dialog.build_options()['adjustments'] == ['none']
     dialog.adjustment_checks['front'].setChecked(True)
     assert dialog.build_options()['adjustments'] == ['none', 'front']
     for check in dialog.period_checks.values():
@@ -317,6 +321,7 @@ def test_preferences_remember_periods_dates_and_adjustments_not_force(tmp_path, 
     first.period_widgets['5m'][0].setChecked(True)
     first.period_widgets['1d'][1].setDate(QDate(2020, 1, 2))
     first.adjustment_checks['back'].setChecked(True)
+    first.adjustment_checks['front'].setChecked(False)  # 取消默认勾选也要记住
     first.benchmark_check.setChecked(False)
     first.force_check.setChecked(True)
     end_before = first.period_widgets['1d'][2].date()

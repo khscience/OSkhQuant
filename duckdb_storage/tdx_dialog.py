@@ -524,6 +524,8 @@ class TdxImportDialog(QDialog):
         self.adj_none_check.setChecked(True)
         self.adj_none_check.setEnabled(False)
         self.adjustment_checks = {'front': QCheckBox('前复权（官方）'), 'back': QCheckBox('后复权（官方）')}
+        # 回测默认用前复权：默认勾上，免得只导原始价后回测被完整性检查拦下（2026-12-18 沙盒验收）
+        self.adjustment_checks['front'].setChecked(True)
         adj_layout.addWidget(self.adj_none_check, 0, 0)
         adj_layout.addWidget(self.adjustment_checks['front'], 0, 1)
         adj_layout.addWidget(self.adjustment_checks['back'], 0, 2)
