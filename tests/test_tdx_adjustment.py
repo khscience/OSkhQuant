@@ -246,3 +246,45 @@ def test_minute_refuses_when_client_daily_is_shorter_than_stored_daily(tmp_path)
             db.conn.execute('SELECT COUNT(*) FROM kline_1m').fetchone()[0] == 0
     finally:
         db.close()
+
+
+def _index_frame(closes, days=(21, 22, 23)):
+    rows = [dict(time=f'2026-09-{day} 00:00', open=c, high=c + 1, low=c - 1, close=c, volume=1000., amount=50.)
+            for day, c in zip(days, closes)]
+    return normalize_records(rows, '000300.SH', '1d', '20260901', '20260930')
+
+
+def _read_index(root):
+    db = StockDB('000300.SH', str(root), read_only=True)
+    try:
+        return db.conn.execute('SELECT * FROM kline_1d ORDER BY time').fetchdf()
+    finally:
+        db.close()
+
+
+def test_index_raw_write_fills_adjusted_columns_with_raw(tmp_path):
+    """2026-12-18 沙盒验收：指数没有除权，tdx 写入后复权列等于原始价（与 BaoStock 一致），前复权回测不再因基准缺列被拦。"""
+    commit_page(tmp_path, '000300.SH', '1d', _index_frame([4000., 4010., 4020.]), {})
+    actual = _read_index(tmp_path)
+    for kind in ('front', 'back', 'front_ratio', 'back_ratio'):
+        for field in ('open', 'high', 'low', 'close'):
+            assert actual[f'{field}_{kind}'].tolist() == actual[field].tolist()
+
+
+def test_index_raw_revision_keeps_adjusted_columns_for_untouched_history(tmp_path):
+    """已有 BaoStock 指数（复权列=原始价）时，tdx 改写个别原始值不再整表清空复权列。"""
+    db = StockDB('000300.SH', str(tmp_path))
+    try:
+        db._ensure_period_table('1d')
+        for day, c in ((10, 3900.), (21, 4000.), (22, 4010.)):
+            db.conn.execute("INSERT INTO kline_1d(time,open,high,low,close,volume,amount,open_front,high_front,low_front,"
+                            "close_front,open_back,high_back,low_back,close_back) VALUES "
+                            f"('2026-09-{day} 09:30',{c},{c + 1},{c - 1},{c},1000,500000,{c},{c + 1},{c - 1},{c},{c},{c + 1},{c - 1},{c})")
+    finally:
+        db.close()
+    commit_page(tmp_path, '000300.SH', '1d', _index_frame([4000., 4011., 4020.]), {})
+    actual = _read_index(tmp_path)
+    assert len(actual) == 4
+    assert actual.close.tolist() == [3900., 4000., 4011., 4020.]
+    assert actual.close_front.tolist() == actual.close.tolist()  # 含 tdx 没覆盖的 9 月 10 日
+    assert actual.open_back.tolist() == actual.open.tolist()

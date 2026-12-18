@@ -6,7 +6,7 @@ import json
 import pandas as pd
 
 from .stock_db import StockDB
-from .tdx_common import PROFILE, RAW_COLUMNS, TdxError, validate_storage_paths
+from .tdx_common import PROFILE, RAW_COLUMNS, TdxError, is_index, validate_storage_paths
 from .tdx_importer import frame_digest
 from .units import ensure_kline_storage_units
 
@@ -56,6 +56,7 @@ def commit_page(root, stock, period, frame, details, *, force=False):
     root = validate_storage_paths(root, [stock])
     db = StockDB(stock, data_root=str(root))
     table = db.PERIOD_TABLE_MAP[period]
+    index = is_index(stock)
     context = details.get("adjustment_context")
     adj_columns = [f"{field}_{adj}" for adj in context["adjustments"] for field in ("open", "high", "low", "close")] if context else []
     verify_columns = RAW_COLUMNS + adj_columns
@@ -128,7 +129,8 @@ def commit_page(root, stock, period, frame, details, *, force=False):
                 conn.execute(f"UPDATE {table} AS target SET {assignments} FROM source_frame AS source WHERE {match}")
                 # Existing adjusted prices cannot remain silently valid after raw revisions.
                 # 本次带复权时复权列随后按新原始价整组重写，tdx 没覆盖的旧行保留原复权，不整表清空
-                adj = [name for name in db.ADJUSTMENT_COLUMNS if name in before.columns] if not context else []
+                # 指数没有除权，复权列始终等于原始价（下面统一重写），不清空
+                adj = [name for name in db.ADJUSTMENT_COLUMNS if name in before.columns] if not context and not index else []
                 if adj:
                     old_adjusted = conn.execute(f"SELECT time,{','.join(adj)} FROM {table} WHERE " +
                                                 " OR ".join(f"{c} IS NOT NULL" for c in adj)).fetchdf()
@@ -137,6 +139,14 @@ def commit_page(root, stock, period, frame, details, *, force=False):
                         conn.execute("INSERT INTO tdx_before_images(audit_id,unit_id,period,previous_rows,reason) VALUES (?,?,?,?,?)",
                                      [uuid.uuid4().hex, unit_id, period, _json_rows(old_adjusted), "invalidate_adjustments"])
                         conn.execute(f"UPDATE {table} SET " + ",".join(f"{c}=NULL" for c in adj))
+            if index:
+                # 2026-12-18 沙盒验收：指数没有除权，复权列与 BaoStock 一样直接等于原始价。
+                # 之前 tdx 写指数只写原始价、原始值一有改动就整表清空复权列，
+                # 首次启动下好的沪深300基准随之失去前复权，前复权回测被完整性检查拦下。
+                present = {r[0] for r in conn.execute(f"DESCRIBE {table}").fetchall()}
+                mirror = [c for c in db.ADJUSTMENT_COLUMNS if c in present]
+                if mirror:
+                    conn.execute(f"UPDATE {table} SET " + ",".join(f'"{c}"="{c.split("_")[0]}"' for c in mirror))
             if context:
                 source_adjusted = frame
                 match = "CAST(target.time AS DATE)=CAST(source.time AS DATE)" if period == "1d" else "target.time=source.time"
