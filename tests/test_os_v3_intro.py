@@ -57,7 +57,7 @@ def test_v3_dialog_highlights_then_comparison(qt_app, monkeypatch):
         for label in dialog.link_labels:
             label.linkActivated.emit(label.property("v3_url"))
         assert opened == urls
-        # 其他区别的对比表
+        # 功能对比表
         text = dialog.table.toPlainText()
         assert f"V{kh_app_identity.SHORT_VERSION}（本软件）" in text
         for item, ours, v3 in kh_v3_intro.COMPARISON_ROWS:
@@ -70,16 +70,13 @@ def test_v3_dialog_highlights_then_comparison(qt_app, monkeypatch):
         dialog.deleteLater()
 
 
-def test_bundled_examples_match_comparison_row():
-    """开源版只带 4 个基础案例（双均线 3 个、RSI 1 个），对比表里写的数目要和实际一致。"""
+def test_bundled_examples_are_four_basic_cases():
+    """开源版只带 4 个基础案例（双均线 3 个、RSI 1 个）。"""
     names = os.listdir(os.path.join(ROOT, "strategies"))
     examples = sorted(name for name in names if name.endswith(".py") and not name.startswith("__"))
     assert len(examples) == 4
     assert all(name.startswith(("【1-MA策略案例】", "【2-RSI策略案例】")) for name in examples)
     assert sorted(name[:-3] for name in examples) == sorted(name[:-3] for name in names if name.endswith(".kh"))
-    row = next(row for row in kh_v3_intro.COMPARISON_ROWS if row[0] == "策略案例")
-    assert row[1].startswith(f"{len(examples)} 个基础案例")
-    assert "持续更新的专栏策略案例" in row[2]
 
 
 def test_first_run_dialog_links_to_v3(qt_app, monkeypatch):
@@ -133,22 +130,28 @@ def test_strategy_code_error_hints_v3_debugging_once(tmp_path):
     assert "内置" not in logs[0]
 
 
-def test_comparison_focuses_on_v3_features_and_cases_disclaimer(qt_app):
+def test_comparison_focuses_on_v3_features(qt_app):
     items = [row[0] for row in kh_v3_intro.COMPARISON_ROWS]
     assert "获取方式" not in items
+    # 不列策略案例；三端通用和 CLI 在表里也各占一行，放在最前面
+    assert "策略案例" not in items
+    assert items[:2] == ["运行系统", "CLI 命令行"]
+    assert "只支持 Windows" in kh_v3_intro.COMPARISON_ROWS[0][1]
+    for word in ("macOS", "Linux", "三端通用"):
+        assert word in kh_v3_intro.COMPARISON_ROWS[0][2]
+    assert "只有图形界面" in kh_v3_intro.COMPARISON_ROWS[1][1]
+    for word in ("数据下载", "回测执行", "远程服务器"):
+        assert word in kh_v3_intro.COMPARISON_ROWS[1][2]
     assert "Web 回测" in items and "包管理" in items
     data_row = next(row for row in kh_v3_intro.COMPARISON_ROWS if row[0] == "数据来源")
     assert "miniQMT" in data_row[2] and "同花顺" in data_row[2]
     for word in ("HTTP 桥接", "tx"):
         assert word not in data_row[2]
     assert "更多数据源" in data_row[2]
-    for word in ("不指定交易标的", "随机数", "算法", "不构成任何策略或投资建议"):
-        assert word in kh_v3_intro.STRATEGY_CASES_NOTE
     dialog = kh_v3_intro.V3IntroDialog()
     try:
         text = dialog.table.toPlainText()
-        assert "策略案例 ※" in text
-        assert kh_v3_intro.STRATEGY_CASES_NOTE in text
+        assert "策略案例" not in text and "※" not in text
         # 字号比主界面大一号，跟主界面一起缩放
         assert dialog.font_px == kh_v3_intro.dialog_font_px(1.0) == 17
         assert kh_v3_intro.dialog_font_px(1.5) == 25

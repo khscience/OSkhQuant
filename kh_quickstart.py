@@ -18,9 +18,12 @@ QUICKSTART_SUBTITLE = "第一次用，按下面四步就能跑通第一个回测
 QUICKSTART_HINT = "不清楚的地方，点「观看视频教程」，跟着视频做一遍。"
 
 QUICKSTART_STEPS = (
-    ("下载数据", "点「打开数据管理」→「BaoStock导入」，填要研究的股票代码，下载日线（免费，不用注册）。"
-                 "开始日期要早于回测开始日期，给均线等指标留出预热期；1 分钟线用「Tushare导入」，需要 Token 和 stk_mins 权限；"
-                 "装了通达信并已登录的，也可以用「tdx数据导入」从客户端导入。"),
+    ("下载数据", "点「打开数据管理」，用下面两种免费方式之一下载要研究的股票：\n"
+                 "· BaoStock导入：填股票代码，下载日线，不用注册。\n"
+                 "· tdx数据导入（电脑上装了通达信的推荐用它）：先打开通达信客户端并登录，再点「tdx数据导入」→"
+                 "「测试连接」（自动找到客户端目录），选股票和周期，点「开始导入」。日线、1 分钟、5 分钟线都能导，"
+                 "默认会顺带补上沪深300基准；分钟线要先在通达信「盘后数据下载」里下好。\n"
+                 "开始日期要早于回测开始日期，给均线等指标留出预热期。1 分钟线也可以用「Tushare导入」，需要 Token 和 stk_mins 权限。"),
     ("加载示例", "工具栏「加载配置」，选一个示例策略（在 文档\\KhQuant_OS\\strategies）。"),
     ("添加股票", "示例策略不带股票：在左侧「股票池设置」点「添加股票」，填刚才下载的股票，再「保存配置」。"),
     ("开始运行", "回测区间要在已下载的数据范围内，点「开始运行」，看回测报告。"),
@@ -155,7 +158,7 @@ class QuickStartDialog(QDialog):
         head = QLabel(step_title)
         head.setObjectName("qsStepTitle")
         texts.addWidget(head)
-        body = QLabel(f"<div style='line-height:140%;'>{html.escape(step_text)}</div>")
+        body = QLabel(f"<div style='line-height:140%;'>{html.escape(step_text).replace(chr(10), '<br>')}</div>")
         body.setObjectName("qsStepText")
         body.setTextFormat(Qt.RichText)
         body.setWordWrap(True)

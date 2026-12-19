@@ -29,7 +29,7 @@ def test_steps_cover_data_examples_stock_pool_and_run(qt_app):
     assert len(dialog.step_frames) == len(kh_quickstart.QUICKSTART_STEPS)
     for frame, (title, text) in zip(dialog.step_frames, kh_quickstart.QUICKSTART_STEPS):
         shown = "\n".join(label.text() for label in frame.findChildren(QLabel))
-        assert title in shown and html.escape(text) in shown
+        assert title in shown and html.escape(text).replace("\n", "<br>") in shown
     assert "观看视频教程" in dialog.hint.text()
     assert "1.5" not in dialog.hint.text()
 
@@ -89,4 +89,7 @@ def test_quickstart_and_welcome_mention_tdx_import():
     import inspect
     download_step = dict(kh_quickstart.QUICKSTART_STEPS)["下载数据"]
     assert "tdx数据导入" in download_step
+    # 通达信要写清楚怎么用：先开客户端登录、测试连接、开始导入，分钟线先在客户端下好
+    for phrase in ("打开通达信客户端并登录", "「测试连接」", "「开始导入」", "盘后数据下载", "沪深300"):
+        assert phrase in download_step
     assert "tdx数据导入" in inspect.getsource(kh_first_run.FirstRunDialog._build_ui)

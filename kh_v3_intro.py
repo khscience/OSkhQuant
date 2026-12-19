@@ -1,10 +1,10 @@
 # coding: utf-8
 """「了解 V3」介绍窗口：先用两块卡片突出 V3 最重要的两项（三端通用、CLI 命令行），
-再用对比表列出其他区别。
+再用对比表逐项列出两版的区别。
 
 卡片和对比表里的每一项都要和 V3 实际提供的功能一致；链接取自官网首页「版本对比」。
-数据来源一行写同花顺和 miniQMT，不写 HTTP 桥接、tx；策略案例下方必须附免责说明（不指定标的、含随机数、
-仅作算法演示）。
+数据来源一行写同花顺和 miniQMT，不写 HTTP 桥接、tx。对比表不列策略案例；三端通用和 CLI
+除了卡片，在表里也各占一行。
 """
 import html
 
@@ -37,9 +37,14 @@ HIGHLIGHTS = (
      (("查看详情", CLI_URL),)),
 )
 
-# 其他区别：（项目，本软件，V3），V3 更有吸引力的放前面
-STRATEGY_CASES_ITEM = "策略案例"
+# 对比表：（项目，本软件，V3），V3 更有吸引力的放前面
 COMPARISON_ROWS = (
+    ("运行系统", "只支持 Windows",
+     "Windows 与 Apple Silicon macOS 都有桌面版，Linux 有命令行和 Web 回测工作台；"
+     "同一套策略代码和 DuckDB 数据三端通用"),
+    ("CLI 命令行", "—（只有图形界面）",
+     "kh 命令不开界面完成数据下载、回测执行、结果查看；可写脚本批量跑、部署到远程服务器，"
+     "也方便交给 AI 编码助手操作"),
     ("数据来源", "BaoStock（免费）、Tushare、tdx 本地客户端（免费）",
      "另加 tdx 后台 Key（不用打开客户端）、同花顺（扶摇开放平台）、miniQMT，并会持续集成更多数据源"),
     ("Web 回测", "—", "Web 回测工作台：在浏览器里跑回测、看结果，手机也能远程访问"),
@@ -48,17 +53,9 @@ COMPARISON_ROWS = (
      "综合数据管理：按数据源顺序只补缺的统一下载、数据体检与无损空间整理、数据库全景；"
      "下载后自动同步除权记录；另有定时自动补充数据"),
     ("包管理", "—", "Python 包管理页：在软件里安装策略要用的第三方库"),
-    (STRATEGY_CASES_ITEM, "4 个基础案例：双均线 3 个、RSI 1 个",
-     "共 14 个：另有 T+0 ETF 网格 4 个、数据库指标读写 4 个、日内多次触发 1 个、通达信公式 1 个；"
-     "另有持续更新的专栏策略案例"),
     ("回测内核", "成交、费用、滑点、T+0 / T+1、复权（使用库里预存的复权价）",
      "同一内核，另有：前/后复权按除权记录统一现算；科创板/北交所申报数量、ST 涨跌幅、"
      "印花税按法定日期分段；可选框架风控"),
-)
-# 策略案例的免责说明，显示在对比表下方
-STRATEGY_CASES_NOTE = (
-    "※ 策略案例说明：案例不指定交易标的，参数中加入了随机数，仅作为算法写法演示，"
-    "不构成任何策略或投资建议。"
 )
 
 # 与主窗口「了解 V3」按钮同一套配色
@@ -105,13 +102,9 @@ def comparison_html() -> str:
         "<th align='left' bgcolor='#5a3320'><font color='#ffb36b'>V3</font></th>"
         "</tr>"
     )
-    def label(item):
-        text = html.escape(item)
-        return f"{text} ※" if item == STRATEGY_CASES_ITEM else text
-
     rows = "".join(
         "<tr>"
-        f"<td bgcolor='#2f2f2f'><b>{label(item)}</b></td>"
+        f"<td bgcolor='#2f2f2f'><b>{html.escape(item)}</b></td>"
         f"<td>{html.escape(ours)}</td>"
         f"<td bgcolor='#3a2a22'>{html.escape(v3)}</td>"
         "</tr>"
@@ -121,7 +114,6 @@ def comparison_html() -> str:
         "<table width='100%' border='1' cellspacing='0' cellpadding='8' "
         "style='border-color:#555555; border-collapse:collapse;'>"
         f"{head}{rows}</table>"
-        f"<p style='color:#d9b38c; margin-top:10px;'>{html.escape(STRATEGY_CASES_NOTE)}</p>"
     )
 
 
@@ -144,7 +136,7 @@ def _open_url(url):
 
 
 class V3IntroDialog(QDialog):
-    """V3 介绍：两块重点卡片 + 其他区别对比表；「前往官网了解 V3」打开官网版本对比。
+    """V3 介绍：两块重点卡片 + 功能对比表；「前往官网了解 V3」打开官网版本对比。
 
     字体和字号跟主窗口一致（主窗口按屏幕放大字号时这里一起放大），
     窗口高度按内容撑开，不用滚动就能看全。
@@ -193,7 +185,7 @@ class V3IntroDialog(QDialog):
             cards.addWidget(self._card(icon, head, desc, ours, links), 1)
         layout.addLayout(cards)
 
-        others = QLabel("其他区别")
+        others = QLabel("功能对比")
         others.setStyleSheet(f"font-size: {int(fp * 1.1)}px; font-weight: bold; color: #e8e8e8;")
         layout.addWidget(others)
 
@@ -283,5 +275,5 @@ class V3IntroDialog(QDialog):
 
 
 __all__ = ["V3_TITLE", "V3_PAGE_URL", "LINUX_URL", "MACOS_URL", "CLI_URL", "HIGHLIGHTS",
-           "COMPARISON_ROWS", "STRATEGY_CASES_ITEM", "STRATEGY_CASES_NOTE", "dialog_font_px",
+           "COMPARISON_ROWS", "dialog_font_px",
            "v3_button_style", "intro_text", "comparison_html", "V3IntroDialog"]
