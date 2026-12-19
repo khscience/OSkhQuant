@@ -40,11 +40,9 @@ HIGHLIGHTS = (
 # 对比表：（项目，本软件，V3），V3 更有吸引力的放前面
 COMPARISON_ROWS = (
     ("运行系统", "只支持 Windows",
-     "Windows 与 Apple Silicon macOS 都有桌面版，Linux 有命令行和 Web 回测工作台；"
-     "同一套策略代码和 DuckDB 数据三端通用"),
+     "Windows、macOS 桌面版，Linux 命令行和 Web 工作台；策略和数据三端通用"),
     ("CLI 命令行", "—（只有图形界面）",
-     "kh 命令不开界面完成数据下载、回测执行、结果查看；可写脚本批量跑、部署到远程服务器，"
-     "也方便交给 AI 编码助手操作"),
+     "不开界面完成下载、回测、看结果；可脚本批量跑、远程部署，便于交给 AI 助手"),
     ("数据来源", "BaoStock（免费）、Tushare、tdx 本地客户端（免费）",
      "另加 tdx 后台 Key（不用打开客户端）、同花顺（扶摇开放平台）、miniQMT，并会持续集成更多数据源"),
     ("Web 回测", "—", "Web 回测工作台：在浏览器里跑回测、看结果，手机也能远程访问"),
@@ -269,6 +267,19 @@ class V3IntroDialog(QDialog):
             pass
         height = max(420, self.height() + extra)
         self.resize(self.width(), min(height, limit) if limit else height)
+        self._keep_on_screen()
+
+    def _keep_on_screen(self):
+        """窗口变高后整体挪回屏幕可用区域，底部按钮不被任务栏挡住。"""
+        try:
+            area = self.screen().availableGeometry()
+        except Exception:
+            return
+        frame = self.frameGeometry()
+        y = min(frame.top(), area.bottom() - frame.height() + 1)
+        y = max(area.top(), y)
+        if y != frame.top():
+            self.move(frame.left(), y)
 
     def open_v3_page(self):
         _open_url(V3_PAGE_URL)

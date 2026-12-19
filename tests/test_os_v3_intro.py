@@ -140,7 +140,7 @@ def test_comparison_focuses_on_v3_features(qt_app):
     for word in ("macOS", "Linux", "三端通用"):
         assert word in kh_v3_intro.COMPARISON_ROWS[0][2]
     assert "只有图形界面" in kh_v3_intro.COMPARISON_ROWS[1][1]
-    for word in ("数据下载", "回测执行", "远程服务器"):
+    for word in ("下载", "回测", "远程"):
         assert word in kh_v3_intro.COMPARISON_ROWS[1][2]
     assert "Web 回测" in items and "包管理" in items
     data_row = next(row for row in kh_v3_intro.COMPARISON_ROWS if row[0] == "数据来源")
@@ -152,6 +152,12 @@ def test_comparison_focuses_on_v3_features(qt_app):
     try:
         text = dialog.table.toPlainText()
         assert "策略案例" not in text and "※" not in text
+        # 窗口变高后要挪回屏幕可用区域，底部按钮不能被任务栏挡住
+        dialog.show()
+        dialog.move(dialog.x(), 10000)
+        dialog._keep_on_screen()
+        area = dialog.screen().availableGeometry()
+        assert dialog.frameGeometry().bottom() <= area.bottom()
         # 字号比主界面大一号，跟主界面一起缩放
         assert dialog.font_px == kh_v3_intro.dialog_font_px(1.0) == 17
         assert kh_v3_intro.dialog_font_px(1.5) == 25
