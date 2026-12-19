@@ -345,6 +345,30 @@ def _login_with_backoff(bs, progress_queue, delays=_LOGIN_RETRY_DELAYS, sleep=ti
     return login_result
 
 
+def _relogin_after_transient_error(bs, progress_queue) -> bool:
+    """网络类错误后在本进程里退出并重新登录，换掉可能已失效的会话。
+
+    不能由主进程结束本进程来换会话：本进程空闲时停在 task_queue.get() 上，
+    手里握着队列的读锁，被强行结束后锁不释放，新进程再也取不到任务。
+    """
+    try:
+        bs.logout()
+    except Exception:
+        pass
+    try:
+        login_result = _login_with_backoff(bs, progress_queue)
+    except Exception as exc:
+        progress_queue.put({"type": "status", "msg": f"BaoStock 重新登录出错（{exc}），换新进程"})
+        return False
+    if login_result.error_code != "0":
+        progress_queue.put({
+            "type": "status",
+            "msg": f"BaoStock 重新登录失败（{login_result.error_msg}），换新进程",
+        })
+        return False
+    return True
+
+
 def _baostock_download_worker(task_queue: Queue, result_queue: Queue, progress_queue: Queue):
     """子进程 worker：登录 baostock，执行任务，返回序列化 DataFrame。"""
     try:
@@ -526,6 +550,11 @@ def _baostock_download_worker(task_queue: Queue, result_queue: Queue, progress_q
                             "task_kind": task_kind,
                         }
                     )
+                    # 网络类错误：本进程自己重登后继续取任务（重试任务可能还由本进程执行）。
+                    # 重登失败就退出，主进程会补一个新进程（新进程启动时登录）。
+                    if _is_transient_data_source_error(str(e)):
+                        if not _relogin_after_transient_error(bs, progress_queue):
+                            break
                 finally:
                     if df_out is not None:
                         try:
@@ -826,10 +855,9 @@ class MultiProcessBaoStockImporter:
         ):
             return False
 
-        # “用户未登录”等错误必须销毁旧会话；新 worker 会重新执行 bs.login()。
-        pid = result.get("worker_pid") or meta.get("pid")
-        if pid:
-            self._terminate_worker_pid(int(pid))
+        # 旧会话由报错的进程自己退出并重登（见 _relogin_after_transient_error）。
+        # 这里不能结束那个进程：它此时空闲在 task_queue.get() 上、握着队列读锁，
+        # 被结束后锁不释放，补位的新进程取不到任务，重试会一直排队到超时。
         next_attempt = current_attempt + 1
         delay = self._retry_delay(next_attempt)
         payload = dict(meta.get("payload") or {})
@@ -1012,8 +1040,8 @@ class MultiProcessBaoStockImporter:
                 meta["stage"] = "failed_pending_delivery"
 
         # 已报「数据已就绪 / 结果已发出」的任务不受运行超时约束。它的进程若在结果
-        # 送达前被结束（例如主进程为同一进程上一个任务的网络错误换进程重登，
-        # _terminate_worker_pid 已把它移出 self.workers，上面的检查看不到），
+        # 送达前被结束（例如运行超时被 _terminate_worker_pid 结束，它已被移出
+        # self.workers，上面的检查看不到），
         # 结果就丢了，调度线程会一直等下去。进程已不在且超过宽限时间仍没收到
         # 结果，按进程退出重试；原结果若晚到，会因 attempt 不一致被当作过期丢弃。
         live_pids = {worker.pid for worker in self.workers if worker.is_alive()}
