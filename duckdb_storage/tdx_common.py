@@ -193,6 +193,9 @@ FRIENDLY_ERRORS = {
     "TDX_UPSTREAM_ERROR": "tdx返回错误：请确认客户端已登录、账户有相应行情权限。",
     "TDX_EMPTY_UNCLASSIFIED": "tdx返回空数据但无法确认原因：请确认客户端已登录后重试。",
     "TDX_CACHE_NOT_READY": "客户端缓存刷新未成功：请确认客户端已登录后重试。",
+    "TDX_NO_L2": ("通达信客户端没有 L2 权限，取不到 1 分钟、5 分钟线（日线不受影响）。"
+                  "开通通达信 L2 后重启客户端再导；也可以用「BaoStock导入」下 5 分钟线，"
+                  "或用「Tushare导入」下 1 分钟线（需要 stk_mins 权限）。"),
     "TDX_DATA_ROOT_REQUIRED": "未设置数据目录：请在软件设置的“DuckDB数据路径”里配置。",
     "TDX_BUSY": "已有tdx任务正在使用该目录或客户端，请等待其结束。",
     "TDX_UNIT_INVALID": "量额单位校验未通过，已停止写入该项（可能是 SDK 单位变化），请反馈。",

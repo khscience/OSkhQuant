@@ -1,7 +1,10 @@
 """Disposable SDK process. Owns no DuckDB connection and exposes no trading API."""
 from __future__ import annotations
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 from pathlib import Path
+import re
 import sys
 
 if __package__ in (None, ""):
@@ -10,6 +13,30 @@ if __package__ in (None, ""):
 from duckdb_storage.tdx_common import (PERIODS, SDK_ROW_LIMIT, TdxError, atomic_json, check_sdk_capabilities,
                                        check_sdk_version, client_environment, parse_date,
                                        validate_client_symbol as validate_symbol, dividend_events)
+
+
+_NO_L2 = re.compile(r"L2\s*权限|没有\s*L2|Level\s*-?\s*2", re.I)
+
+
+def _refresh_kline(tq, stocks, period, label):
+    """调用 refresh_kline，失败时带上 SDK 打印的原因。
+
+    SDK 刷新失败时只 print 原因、返回 None（如“客户端没有L2权限，盘中无法下载小于日线的数据”），
+    这里把打印截下来放进错误信息；没有 L2 权限单独报 TDX_NO_L2，界面能直接说清楚。
+    """
+    printed = io.StringIO()
+    with redirect_stdout(printed), redirect_stderr(printed):
+        result = tq.refresh_kline(stock_list=stocks, period=period)
+    text = printed.getvalue().strip()
+    if text:
+        print(text, file=sys.stderr)  # 原样留在 worker.log
+    decoded = json.loads(result) if isinstance(result, str) else result
+    if isinstance(decoded, dict) and str(decoded.get("ErrorId")) == "0":
+        return result
+    detail = f"{label}：{result}" + (f"；客户端提示：{text}" if text else "")
+    if _NO_L2.search(text) or _NO_L2.search(str(result)):
+        raise TdxError("TDX_NO_L2", detail)
+    raise TdxError("TDX_CACHE_NOT_READY", detail)
 
 
 def _validate_request(request):
@@ -71,17 +98,15 @@ def _query(tq, env, diagnostics, observed, request):
     del diagnostics[:]  # 每个请求只看本次调用的诊断
     refresh_result = None
     if request.get("refresh"):
-        refresh_result = tq.refresh_kline(stock_list=[request["stock"]], period=request["period"])
-        decoded = json.loads(refresh_result) if isinstance(refresh_result, str) else refresh_result
-        if not isinstance(decoded, dict) or str(decoded.get("ErrorId")) != "0":
-            raise TdxError("TDX_CACHE_NOT_READY", f"刷新未明确成功：{refresh_result}")
+        refresh_result = _refresh_kline(tq, [request["stock"]], request["period"], "刷新未明确成功")
     raw = tq.get_market_data(field_list=[], stock_list=[request["stock"]], period=request["period"],
         start_time=request["start"] + "000000", end_time=request["end"] + "235959",
         count=-1, dividend_type=request.get("adjustment", "none"), fill_data=False)
     for diagnostic in diagnostics:
         errors = [diagnostic] + list(diagnostic.get("security_errors", {}).values())
         if diagnostic.get("Errors") or any(str(d.get("ErrorId", "0")) != "0" for d in errors):
-            raise TdxError("TDX_UPSTREAM_ERROR", json.dumps(diagnostic, ensure_ascii=False))
+            detail = json.dumps(diagnostic, ensure_ascii=False)
+            raise TdxError("TDX_NO_L2" if _NO_L2.search(detail) else "TDX_UPSTREAM_ERROR", detail)
     if not isinstance(raw, dict):
         raise TdxError("TDX_RESPONSE_INVALID", "行情返回不是字典")
     fields, axis = {}, None
@@ -180,10 +205,7 @@ class _Session:
         if request["period"] not in PERIODS:
             raise TdxError("INVALID_REQUEST", "无效周期")
         self._ensure(request)
-        result = self.tq.refresh_kline(stock_list=stocks, period=request["period"])
-        decoded = json.loads(result) if isinstance(result, str) else result
-        if not isinstance(decoded, dict) or str(decoded.get("ErrorId")) != "0":
-            raise TdxError("TDX_CACHE_NOT_READY", f"批量刷新未明确成功：{result}")
+        result = _refresh_kline(self.tq, stocks, request["period"], "批量刷新未明确成功")
         return {"records": [], "refresh_result": result, "refreshed": stocks, "environment": self.env}
 
     def _ensure(self, request):
