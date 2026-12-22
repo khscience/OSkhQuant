@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date as datetime_date
 from datetime import datetime, timedelta, time as datetime_time
+from functools import lru_cache
 import logging
 import math
 from typing import Iterable, Mapping, Optional, Sequence, Tuple
@@ -228,6 +229,17 @@ def required_columns_for_period(
     return requested
 
 
+@lru_cache(maxsize=65536)
+def _checked_date8(compact: str) -> str:
+    """校验 YYYYMMDD 是否真实日期；非法日期抛 ValueError（异常不进缓存）。
+
+    规划缺口时每只股票都要把同一份近 3000 天的日历解析一遍；同一字符串的结果固定，缓存即可。
+    """
+
+    datetime.strptime(compact, "%Y%m%d")
+    return compact
+
+
 def normalize_date8(value: str) -> str:
     """把 GUI/CLI 使用的日期或时间字符串归一化为 YYYYMMDD。"""
 
@@ -235,9 +247,7 @@ def normalize_date8(value: str) -> str:
     if not text:
         raise ValueError("日期不能为空")
     compact = text[:10].replace("-", "").replace("/", "")
-    compact = compact[:8]
-    datetime.strptime(compact, "%Y%m%d")
-    return compact
+    return _checked_date8(compact[:8])
 
 
 def required_price_columns(
@@ -564,7 +574,7 @@ def expected_trade_dates(
         if date8 > today8:
             ignored_open.append(date8)
             continue
-        if not include_open_session and _is_unclosed_today(
+        if date8 == today8 and not include_open_session and _is_unclosed_today(
             date8, current, close_grace_time,
         ):
             ignored_open.append(date8)

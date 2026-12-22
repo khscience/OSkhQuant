@@ -99,7 +99,10 @@ def check_unit_consistency(frame):
 
 def windows(start, end, period):
     left, right = parse_date(start), parse_date(end)
-    days = {"1d": 365, "1m": 20, "5m": 60}[period]
+    # 日线自 1990 年起全历史约 8500 根，远小于单次上限（SDK_ROW_LIMIT），一次取完整个区间；
+    # 以前按 365 天一页，2015 年起每只要十几次取数和写库，全市场很慢。真碰到上限时
+    # fetch_pages 仍会对半拆分。分钟线不变。
+    days = {"1d": 365 * 40, "1m": 20, "5m": 60}[period]
     while left <= right:
         stop = min(right, left + timedelta(days=days - 1))
         yield left.strftime("%Y%m%d"), stop.strftime("%Y%m%d")

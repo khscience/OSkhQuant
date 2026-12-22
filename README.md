@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/khscience/OSkhQuant/releases/latest"><img src="https://img.shields.io/badge/%E7%89%88%E6%9C%AC-2.3.0-2F80ED?style=flat-square" alt="版本"></a>
+  <a href="https://github.com/khscience/OSkhQuant/releases/latest"><img src="https://img.shields.io/badge/%E7%89%88%E6%9C%AC-2.3.1-2F80ED?style=flat-square" alt="版本"></a>
   <img src="https://img.shields.io/badge/%E7%B3%BB%E7%BB%9F-Windows%2010%2F11-0078D6?style=flat-square&logo=windows" alt="系统">
   <img src="https://img.shields.io/badge/Python-3.11-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python">
   <a href="LICENSE"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-CC%20BY--NC%204.0-6C757D?style=flat-square" alt="许可"></a>

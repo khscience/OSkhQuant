@@ -1,12 +1,12 @@
 ; 看海量化回测平台（开源版）安装脚本
 ;
 ;   ISCC.exe installer.iss                      （版本号取下面的默认值）
-;   ISCC.exe /DMyAppVersion=2.3.0 installer.iss （CI 传入）
+;   ISCC.exe /DMyAppVersion=2.3.1 installer.iss （CI 传入）
 ;
 ; 和 V2.1 及看海量化的其他版本是彼此独立的软件：AppId、安装目录、开始菜单组、exe 名都不同，
 ; 可以装在同一台电脑上同时运行。本脚本不写 PATH，也不手工写任何注册表项。
 #ifndef MyAppVersion
-  #define MyAppVersion "2.3.0"
+  #define MyAppVersion "2.3.1"
 #endif
 #define MyAppName "看海量化回测平台（开源版）"
 #define MyAppPublisher "Mr.看海"

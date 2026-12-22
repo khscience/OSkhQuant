@@ -561,3 +561,14 @@ def test_manifest_writes_are_throttled_but_final_is_complete(tmp_path, tmp_setti
     assert len(writes) == 2 and writes[-1] != "running"  # 开头一次 + 收尾一次
     saved = json.loads(Path(result["manifest"]).read_text(encoding="utf-8"))
     assert len(saved["tasks"]) == len(result["tasks"]) and saved["written"] == result["written"]
+
+
+def test_daily_full_range_is_one_page_minutes_unchanged():
+    """日线一次取完整个区间，不再按年拆十几次；分钟线仍按原来的短区间分页。"""
+    from duckdb_storage.tdx_importer import windows
+
+    assert list(windows("20150101", "20260930", "1d")) == [("20150101", "20260930")]
+    assert list(windows("19900101", "20261231", "1d")) == [("19900101", "20261231")]
+    assert list(windows("20260101", "20260215", "1m")) == [
+        ("20260101", "20260120"), ("20260121", "20260209"), ("20260210", "20260215")]
+    assert len(list(windows("20260101", "20260930", "5m"))) == 5

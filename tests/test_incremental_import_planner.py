@@ -518,3 +518,18 @@ def test_daily_indicator_update_matches_date_across_different_times(stock_db):
             "pctChg": 1.5,
         }
     ]
+
+
+def test_expected_trade_dates_validation_and_open_session_unchanged():
+    # 日期校验加了缓存：非法日期每次都要报错，当天未收盘/未来日期仍被忽略
+    from duckdb_storage.incremental import expected_trade_dates, normalize_date8
+
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            normalize_date8("20240230")
+    assert normalize_date8("2024-06-12 09:30:00") == "20240612"
+    days = ["2024-06-11", "20240612", "20240613"]
+    assert expected_trade_dates("20240611", "20240613", trade_days=days, now=datetime(2024, 6, 12, 14, 0)) == (
+        ("20240611",), ("20240612", "20240613"))
+    assert expected_trade_dates("20240611", "20240613", trade_days=days, now=datetime(2024, 6, 12, 15, 30)) == (
+        ("20240611", "20240612"), ("20240613",))
