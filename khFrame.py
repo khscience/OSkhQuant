@@ -2650,6 +2650,11 @@ class KhQuantFramework:
                 "__framework__": self
             }
             
+            # init() 里 khHistory/khMA/khKline 不传时间时，按回测开始那天 00:01 算，只看得到前一个交易日为止；
+            # 不设的话会退回电脑当前时间，读到回测期间甚至今天的数据（重复运行时还会用上次停下的时刻）。
+            # 不用零点：khKline 遇到 00:00 会把当天整根日线算进来
+            self._kh_callback_clock = pd.to_datetime(str(self.config.backtest_start)).to_pydatetime().replace(hour=0, minute=1)
+
             # 调用策略初始化函数，并传递完整数据结构
             strategy_init_start = time.time()
             import khQuantImport as _khimport_init

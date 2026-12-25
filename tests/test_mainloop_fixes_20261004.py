@@ -10,8 +10,9 @@
   [1]  最后一天盘后信号转为挂单, 不直接成交
   [19] 盘前回调只看到上一交易日最后一根 bar, 首日无个股行情
   [22][23] 自定义定时(tick): 去重, 全量与分段时刻一致, [T-5,T] 最新一笔, datetime time 列不崩
+  init() 里不传时间取历史: 截止到回测开始日前一个交易日 (2026-12-25)
 
-全部使用内存行情 (FakeDataManager), 不读写用户真实行情库。
+使用内存行情 (FakeDataManager) 或临时目录里的小库, 不读写用户真实行情库。
 """
 import datetime
 import json
@@ -549,3 +550,47 @@ def test_custom_trigger_last_setpoint_without_data_still_records_day(monkeypatch
     stats = records["daily_stats"]
     assert [r["date"] for r in stats] == DAYS[:2]
     assert stats[0]["market_value"] == pytest.approx(100 * 10.8)
+
+
+# ───────────────────────── init() 里取历史 ─────────────────────────
+def test_init_reads_history_up_to_backtest_start(monkeypatch, tmp_path, capsys):
+    """库里数据更新到今天时, init() 里不传时间取历史也只能看到回测开始之前的。"""
+    import khDataSource
+    from duckdb_storage.manager import DuckDBManager
+    from duckdb_storage.stock_db import StockDB
+
+    root = tmp_path / "khData"
+    now = pd.Timestamp.now()
+    days = [*pd.bdate_range("2023-11-01", "2023-12-29"), *pd.to_datetime(DAYS), *pd.bdate_range(end=now.normalize(), periods=60)]
+    DuckDBManager(data_root=str(root), read_only=False)  # 建 metadata.db
+    DuckDBManager.close_instances(data_root=str(root))
+    db = StockDB(CODE, str(root))
+    try:
+        db._ensure_period_table("1d")
+        for day in days:
+            price = 10.0 if day < pd.Timestamp(DAYS[0]) else 99.0
+            db.conn.execute(
+                "INSERT INTO kline_1d (time, open, high, low, close, volume, amount) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [(day + pd.Timedelta(hours=9, minutes=30)).to_pydatetime(), price, price, price, price, 1000.0, 1.0e6])
+    finally:
+        db.close()
+    strat = _write_strategy(tmp_path, (
+        "seen = []\n"
+        "def init(stocks=None, data=None):\n"
+        f"    df = khHistory(['{CODE}'], ['close'], 5, '1d')['{CODE}']\n"
+        f"    bars = khKline('{CODE}', '1d', 5)['{CODE}']\n"
+        f"    seen.extend([(str(x['time'].iloc[-1])[:10], len(x)) for x in (df, bars)] + [khMA('{CODE}', 5)])\n"
+        "def khHandlebar(data): return []\n"
+    ))
+    cfg = _write_config(tmp_path, strat, kline_period="1d", trigger={"type": "1d"})
+    frames = {(CODE, "1d"): _daily_frame([99.0, 99.0, 99.0]), (BENCH, "1d"): _bench_frame()}
+    fw, _ = _build_framework(monkeypatch, tmp_path, cfg, strat, FakeDataManager(frames))
+    monkeypatch.setattr(khDataSource, "_data_source_manager", khDataSource.DataSourceManager("duckdb", str(root)))
+    fw._kh_callback_clock = now.to_pydatetime()  # 重复运行时上次留下的时刻不能带进来
+    try:
+        _run(fw)
+    finally:
+        DuckDBManager.close_instances(data_root=str(root))
+    capsys.readouterr()
+    # 回测从 2024-01-02 开始，这一天的日线（含收盘价）也不能看到
+    assert _strategy_module(fw).seen == [("2023-12-29", 5), ("2023-12-29", 5), pytest.approx(10.0)]
