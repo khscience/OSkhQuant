@@ -33,6 +33,26 @@ def main_splitter_default_sizes(total_width):
     return sizes
 
 
+def fit_splitter_sizes(sizes, minimums):
+    """不够宽的栏从有富余的栏匀，总宽不变；三栏都放不下时由左栏让出来（它有滚动条）。"""
+    total = sum(sizes)
+    sizes = [max(size, least) for size, least in zip(sizes, minimums)]
+    for index in (2, 1):
+        sizes[index] -= min(sum(sizes) - total, sizes[index] - minimums[index])
+    sizes[0] = max(0, total - sizes[1] - sizes[2])
+    return sizes
+
+
+def saved_splitter_sizes(state):
+    """存下的各栏实际宽度。QSplitter 恢复时会按现在的总宽缩放，看不出当时拖的是多宽。"""
+    from PyQt5.QtCore import QDataStream
+
+    stream = QDataStream(state)
+    stream.readInt32()  # 标记
+    stream.readInt32()  # 版本
+    return [stream.readInt32() for _ in range(min(stream.readInt32(), 8))]
+
+
 def wrapped_label(text):
     """自动换行的说明文字：栏宽被拖窄时整句换行显示，不会被截断。"""
     label = QLabel(text)
@@ -134,7 +154,7 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPushBu
                            QCalendarWidget, QTimeEdit, QFormLayout, QSpacerItem, QGridLayout, QStatusBar, QInputDialog,
                            QHeaderView, QStyleFactory, QGraphicsDropShadowEffect, QProgressBar, QSplashScreen, QToolButton,
                            QDesktopWidget, QDialogButtonBox)
-from PyQt5.QtGui import QIcon, QCursor, QFont, QColor, QPainter, QPen, QBrush, QPixmap, QTextCursor, QPalette, QDoubleValidator, QIntValidator, QDesktopServices
+from PyQt5.QtGui import QIcon, QCursor, QFont, QColor, QPainter, QPen, QBrush, QPixmap, QTextCursor, QPalette, QTextCharFormat, QDoubleValidator, QIntValidator, QDesktopServices
 
 
 def _dispatch_duckdb_viewer_destroyed(owner, target):
@@ -166,7 +186,9 @@ from qt_settings_bridge import KhQtSettings
 from backtest_runtime_config import (
     apply_system_runtime_settings,
     build_headless_settings,
+    carry_unmanaged_config,
     is_memory_error,
+    normalize_loaded_config,
     preserve_strategy_runtime_blocks,
     stamp_memory_decision,
     strip_runtime_config,
@@ -792,9 +814,9 @@ class KhQuantGUI(QMainWindow):
         self._close_after_strategy_stop = False
         self._force_close_after_strategy_stop = False
         self.max_log_lines = self.settings.value('max_log_lines', 1000, type=int)  # 最大日志显示行数
-        self._pending_log_html = []
+        self._pending_log_lines = []
+        self._delayed_level_counts = {}
         self._log_flush_scheduled = False
-        self._log_display_batch_size = 200
         self._log_display_interval_ms = 50
         self._last_progress_ui_update_ts = 0.0
         self._last_progress_ui_value = None
@@ -1064,6 +1086,13 @@ class KhQuantGUI(QMainWindow):
 
     def get_scaled_stylesheet(self):
         """获取根据分辨率缩放的样式表"""
+        # 2026-12-20：下拉/数字/日期框箭头改用生成的三角图片（原先用边框画三角，Qt 不支持，只显示一个小白点）
+        from duckdb_storage.import_dialog_common import arrow_icon_url
+        _arrow_down = arrow_icon_url('down', '#e8e8e8', scale=getattr(self, 'font_scale', None))
+        _arrow_up = arrow_icon_url('up', '#e8e8e8', scale=getattr(self, 'font_scale', None), base=(8, 5))
+        _arrow_spin_down = arrow_icon_url('down', '#e8e8e8', scale=getattr(self, 'font_scale', None), base=(8, 5))
+        _arrow_box_w = int(10 * max(1.0, float(getattr(self, 'font_scale', 1.0) or 1.0))) + 6
+        _spin_btn_w = int(8 * max(1.0, float(getattr(self, 'font_scale', 1.0) or 1.0))) + 8
         # 基础字体大小
         base_sizes = {
             'small': 12,
@@ -1186,19 +1215,12 @@ class KhQuantGUI(QMainWindow):
             }}
             QComboBox::drop-down {{
                 border: none;
-                width: 20px;
+                width: {_arrow_box_w}px;
                 background-color: transparent;
             }}
             QComboBox::down-arrow {{
-                image: none;
-                border-left: 6px solid transparent;
-                border-right: 6px solid transparent;
-                border-top: 8px solid #e8e8e8;
-                margin-right: 6px;
-                margin-top: 2px;
-            }}
-            QComboBox::down-arrow:hover {{
-                border-top: 8px solid #ffffff;
+                image: url({_arrow_down});
+                border: none;
             }}
             QComboBox QAbstractItemView {{
                 background-color: #404040;
@@ -1261,6 +1283,7 @@ class KhQuantGUI(QMainWindow):
             }}
             
             /* 滚动条样式 */
+            QScrollBar::add-page, QScrollBar::sub-page {{ background: none; }}
             QScrollBar:vertical {{
                 background-color: #3a3a3a;
                 width: 15px;
@@ -1357,30 +1380,24 @@ class KhQuantGUI(QMainWindow):
             QSpinBox::up-button, QDoubleSpinBox::up-button {{
                 subcontrol-origin: border;
                 subcontrol-position: top right;
-                width: 16px;
+                width: {_spin_btn_w}px;
                 border-left: 1px solid #4d4d4d;
                 background-color: #505050;
             }}
             QSpinBox::down-button, QDoubleSpinBox::down-button {{
                 subcontrol-origin: border;
                 subcontrol-position: bottom right;
-                width: 16px;
+                width: {_spin_btn_w}px;
                 border-left: 1px solid #4d4d4d;
                 background-color: #505050;
             }}
             QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
-                image: none;
-                border-left: 4px solid transparent;
-                border-right: 4px solid transparent;
-                border-bottom: 6px solid #e8e8e8;
-                margin-left: 4px;
+                image: url({_arrow_up});
+                border: none;
             }}
             QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
-                image: none;
-                border-left: 4px solid transparent;
-                border-right: 4px solid transparent;
-                border-top: 6px solid #e8e8e8;
-                margin-left: 4px;
+                image: url({_arrow_spin_down});
+                border: none;
             }}
             
             /* 日期时间编辑器样式 */
@@ -1399,16 +1416,13 @@ class KhQuantGUI(QMainWindow):
             QDateEdit::drop-down, QTimeEdit::drop-down, QDateTimeEdit::drop-down {{
                 subcontrol-origin: padding;
                 subcontrol-position: top right;
-                width: 20px;
+                width: {_arrow_box_w}px;
                 border-left: 1px solid #4d4d4d;
                 background-color: #505050;
             }}
             QDateEdit::down-arrow, QTimeEdit::down-arrow, QDateTimeEdit::down-arrow {{
-                image: none;
-                border-left: 6px solid transparent;
-                border-right: 6px solid transparent;
-                border-top: 8px solid #e8e8e8;
-                margin-right: 2px;
+                image: url({_arrow_down});
+                border: none;
             }}
             
             /* 文本编辑器样式 */
@@ -1564,8 +1578,11 @@ class KhQuantGUI(QMainWindow):
         """发送日志信号"""
         self.log_signal.emit(message, level)
         
-    def log_error(self, error_msg, error):
-        """记录错误日志：运行日志面板只显示一句话，完整堆栈写进日志文件。"""
+    def log_error(self, error_msg, error, strategy_file=None):
+        """记录错误日志：运行日志面板只显示一句话，完整堆栈写进日志文件。
+
+        给了 strategy_file 时，错误出在策略里的会带上第几行。
+        """
         try:
             from khFrame import is_error_logged
             if is_error_logged(error):
@@ -1573,7 +1590,11 @@ class KhQuantGUI(QMainWindow):
                 return
         except Exception:
             pass
-        message = f"{error_msg}: {str(error)}"
+        detail = str(error)
+        if strategy_file:
+            from khFrame import describe_strategy_error
+            detail = describe_strategy_error(error, strategy_file)
+        message = f"{error_msg}: {detail}"
         self.log_message(message, "ERROR")
         log_exception_to_file(message, error)
 
@@ -1590,7 +1611,7 @@ class KhQuantGUI(QMainWindow):
                         pass
 
             self.log_handler = GUILogHandler(self)
-            self.log_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+            self.log_handler.setFormatter(logging.Formatter('%(message)s'))
             root_logger.addHandler(self.log_handler)
         except Exception as e:
             logging.warning(f"安装GUI日志处理器失败: {e}")
@@ -1641,15 +1662,24 @@ class KhQuantGUI(QMainWindow):
         for index in (1, 2):
             panel = splitter.widget(index)
             panel.setMinimumWidth(max(panel.minimumWidth(), panel.minimumSizeHint().width()))
+        # 内容要多宽，窗口显示后才量得准（显示前偏小）。先把窗口加宽到位再分栏：分完再加宽，
+        # Qt 会把三栏一起按比例放大，左栏又不够了
+        if not self.isMaximized():
+            self.center_window()
+        minimums = [self._left_panel_width(), splitter.widget(1).minimumWidth(), splitter.widget(2).minimumWidth()]
         saved = self.settings.value(MAIN_SPLITTER_STATE_KEY)
         try:
             if saved and splitter.restoreState(saved) and all(size > 0 for size in splitter.sizes()):
+                # 当时左栏放得下，换到小一些的窗口被按比例缩窄了，要补回来，免得内容被截断（旧版默认宽度
+                # 少算了十几像素，也算放得下）；当时就拖得更窄的照用户的来
+                if splitter.sizes()[0] < minimums[0] <= saved_splitter_sizes(saved)[0] + 24:
+                    splitter.setSizes(fit_splitter_sizes(splitter.sizes(), minimums))
                 return
         except Exception:
             pass
         handles = splitter.handleWidth() * max(0, splitter.count() - 1)
-        splitter.setSizes(main_splitter_default_sizes(splitter.width() - handles))
-
+        splitter.setSizes(fit_splitter_sizes(main_splitter_default_sizes(splitter.width() - handles), minimums))
+        
     def changeEvent(self, event):
         """窗口状态变化事件，处理窗口还原时居中显示"""
         super().changeEvent(event)
@@ -1658,18 +1688,30 @@ class KhQuantGUI(QMainWindow):
                 # 窗口处于正常状态（非最大化非最小化），进行居中显示
                 self.center_window()
                 
-    def _main_content_min_width(self):
-        """三栏按默认比例排布时，左栏配置内容不出横向滚动条所需的窗口宽度（0 表示无法估算）。"""
+    def _left_panel_width(self):
+        """左栏配置内容不出横向滚动条所需的宽度（0 表示无法估算）。"""
         area = getattr(self, "left_scroll_area", None)
         if sys.platform == "darwin" or area is None or area.widget() is None:
             return 0
         area.widget().ensurePolished()  # 样式表生效后再量尺寸，窗口显示前量出来的才准
         panel = area.widget().minimumSizeHint().width() + area.verticalScrollBar().sizeHint().width() + 2 * area.frameWidth()
         m = self.left_layout.contentsMargins()
-        panel += m.left() + m.right()
+        return panel + m.left() + m.right()
+
+    def _main_content_min_width(self):
+        """三栏按默认比例排布时，左栏不出横向滚动条、中右两栏也放得下所需的窗口宽度（0 表示无法估算）。"""
+        left = self._left_panel_width()
+        if not left:
+            return 0
+        others = 0
+        for index in (1, 2):
+            panel = self.main_splitter.widget(index)
+            panel.ensurePolished()
+            others += max(panel.minimumWidth(), panel.minimumSizeHint().width())
         outer = self.ui_metrics["main_layout_margins"]
         handles = 2 * 6  # 分隔条两根拖动柄
-        return int(panel * sum(MAIN_SPLITTER_RATIOS) / MAIN_SPLITTER_RATIOS[0]) + outer[0] + outer[2] + handles
+        by_ratio = int(left * sum(MAIN_SPLITTER_RATIOS) / MAIN_SPLITTER_RATIOS[0])
+        return max(by_ratio, left + others) + outer[0] + outer[2] + handles
 
     def center_window(self):
         """将窗口居中显示在主屏幕；返回 False 表示屏幕宽度放不下完整内容，应最大化显示"""
@@ -2364,7 +2406,6 @@ class KhQuantGUI(QMainWindow):
             },
             "data": {
                 "kline_period": "1m",
-                "stock_list_file": "",
                 "fields": ["time", "open", "high", "low", "close", "volume", "amount"],
                 "dividend_type": "front"
             },
@@ -2385,13 +2426,7 @@ class KhQuantGUI(QMainWindow):
                         "tick_count": 2,  # 跳数（用于tick类型，表示跳2个最小单位，即0.02元）
                         "ratio": 0.001  # 滑点比例（用于ratio类型，0.001表示0.1%）
                     }
-                },
-                "risk": {
-                    "position_limit": 0.95,
-                    "order_limit": 100,
-                    "loss_limit": 0.1
-                },
-                "strategy_file": ""
+                }
             }
         }
 
@@ -2533,6 +2568,12 @@ class KhQuantGUI(QMainWindow):
         
         # 连接开始日期变化信号
         self.start_date.dateChanged.connect(self.on_start_date_changed)
+        self.start_date.setDate(QDate.currentDate().addYears(-1))
+        self.end_date.setDate(QDate.currentDate())
+        # 软件开着过夜后，日期上限要跟着走到当天
+        self._date_limit_timer = QTimer(self)
+        self._date_limit_timer.timeout.connect(self._refresh_date_limits)
+        self._date_limit_timer.start(10 * 60 * 1000)
         
         time_group.setLayout(time_layout)
         backtest_layout.addWidget(time_group)
@@ -3100,8 +3141,8 @@ class KhQuantGUI(QMainWindow):
         """读取当前 .kh 作为运行配置基准，避免 GUI 默认控件污染策略参数。"""
         config_path = getattr(self, "current_config_file", None)
         if config_path and os.path.exists(config_path):
-            with open(config_path, "r", encoding="utf-8") as f:
-                return json.load(f)
+            with open(config_path, "r", encoding="utf-8-sig") as f:
+                return normalize_loaded_config(json.load(f))
         return copy.deepcopy(getattr(self, "config", {}) or {})
 
     def _remember_loaded_config_state(self):
@@ -3139,6 +3180,26 @@ class KhQuantGUI(QMainWindow):
             return True
         return self._normalize_for_compare(value) != self._normalize_for_compare(old_section.get(key))
 
+    @staticmethod
+    def _input_number(edit, name, integer=False):
+        """读一个数字输入框；没填或不是数字时抛出能直接给用户看的提示。"""
+        text = edit.text().strip()
+        if not text:
+            raise ValueError(f"“{name}”还没有填写")
+        try:
+            return int(float(text)) if integer else float(text)
+        except (ValueError, OverflowError):
+            raise ValueError(f"“{name}”不是有效的数字：{text}") from None
+
+    def _collect_trade_cost(self):
+        return {
+            "min_commission": self._input_number(self.min_commission, "最低佣金"),
+            "commission_rate": self._input_number(self.commission_rate, "佣金比例"),
+            "stamp_tax_rate": self._input_number(self.stamp_tax, "卖出印花税"),
+            "flow_fee": self._input_number(self.flow_fee, "流量费"),
+            "slippage": self.get_slippage_settings(),
+        }
+
     def _collect_ui_runtime_state(self):
         """采集 GUI 当前显示的回测相关状态，不直接写入 self.config。"""
         trigger_type = self.get_trigger_type()
@@ -3155,16 +3216,10 @@ class KhQuantGUI(QMainWindow):
         backtest = {
             "start_time": self.start_date.date().toString("yyyyMMdd"),
             "end_time": self.end_date.date().toString("yyyyMMdd"),
-            "init_capital": float(self.initial_cash.text()),
+            "init_capital": self._input_number(self.initial_cash, "初始资金"),
             "benchmark": self.benchmark_input.text().strip() or "000300.SH",
-            "min_volume": int(self.min_volume.text()),
-            "trade_cost": {
-                "min_commission": float(self.min_commission.text()),
-                "commission_rate": float(self.commission_rate.text()),
-                "stamp_tax_rate": float(self.stamp_tax.text()),
-                "flow_fee": float(self.flow_fee.text()),
-                "slippage": self.get_slippage_settings(),
-            },
+            "min_volume": self._input_number(self.min_volume, "最小交易量", integer=True),
+            "trade_cost": self._collect_trade_cost(),
             "trigger": trigger_config,
             "pre_trigger": {
                 "enabled": self.pre_trigger_checkbox.isChecked(),
@@ -3221,12 +3276,13 @@ class KhQuantGUI(QMainWindow):
         ui_bt = ui_state["backtest"]
         bt_changed = False
         for key in ("start_time", "end_time", "init_capital", "benchmark"):
-            if self._ui_field_changed("backtest", key, ui_bt.get(key)):
+            # 文件里没写的项按界面显示的值运行
+            if key not in base_bt or self._ui_field_changed("backtest", key, ui_bt.get(key)):
                 base_bt[key] = ui_bt.get(key)
                 bt_changed = True
         for key in ("min_volume", "trade_cost", "trigger", "pre_trigger", "post_trigger"):
             changed = self._ui_field_changed("backtest", key, ui_bt.get(key))
-            if changed or not has_baseline:
+            if changed or not has_baseline or (key == "trigger" and key not in base_bt):
                 if key == "trade_cost":
                     base_bt[key] = _merge_trade_cost_config(
                         base_bt.get(key),
@@ -3251,7 +3307,10 @@ class KhQuantGUI(QMainWindow):
             old_value = (baseline.get("data", {}) or {}).get(key)
             new_value = ui_data.get(key)
             changed = self._normalize_for_compare(old_value) != self._normalize_for_compare(new_value)
-            if changed or not has_baseline:
+            absent = key not in base_data and not (
+                key == "stock_list" and ("stock_pool" in base_data or "stock_list_file" in base_data)
+            )
+            if changed or not has_baseline or absent:
                 base_data[key] = new_value
                 data_changed = True
         if data_changed or "data" in cfg:
@@ -3560,6 +3619,26 @@ class KhQuantGUI(QMainWindow):
         except Exception as e:
             print(f"状态栏更新失败: {message}")  # 错误时至少输出到控制台
 
+    def _finish_previous_run(self):
+        """回测结束后的收尾要等 2 秒；这期间又点开始时先做完，否则会删掉这一次的临时配置、收起进度条。"""
+        finalize = getattr(self, "_pending_run_finalize", None)
+        if finalize is not None:
+            finalize()
+
+    def _check_run_inputs(self, runtime_config):
+        """运行前检查策略文件和金额、费率、触发时间点，有问题时抛出能直接给用户看的提示。"""
+        from khConfig import check_backtest_inputs
+        strategy_file = str(runtime_config.get("strategy_file") or "").strip()
+        if not strategy_file:
+            raise ValueError("请先选择策略文件")
+        resolved = self._resolve_strategy_file_path(strategy_file)
+        if not os.path.isfile(resolved):
+            raise ValueError(f"找不到策略文件：\n{resolved}")
+        # 费用按界面上填的检查：超出范围的值在合并配置时会被换成默认值，那样用户看不出来
+        backtest = dict(runtime_config.get("backtest") or {})
+        backtest["trade_cost"] = self._collect_trade_cost()
+        check_backtest_inputs(backtest)
+
     def start_strategy(self):
         # 点击开始时先校验，失败不创建线程、不写临时配置、不做行情初始化。
         from khConfig import require_stock_list
@@ -3568,6 +3647,8 @@ class KhQuantGUI(QMainWindow):
             runtime_config = self._build_runtime_config_for_run()
             data_config = runtime_config.get("data", {})
             require_stock_list(data_config.get("stock_list", data_config.get("stock_pool", [])))
+            self._check_run_inputs(runtime_config)
+            self._finish_previous_run()
         except Exception as e:
             QMessageBox.warning(self, "无法开始回测", str(e))
             self.log_message(f"回测未启动：{e}", "ERROR")
@@ -3643,6 +3724,7 @@ class KhQuantGUI(QMainWindow):
             
             # 设置策略运行状态标志
             self.strategy_is_running = True
+            self._strategy_failed = False
 
             # 显示并重置进度条 (只在回测模式下)
             if self.get_run_mode() == "backtest":
@@ -3679,23 +3761,28 @@ class KhQuantGUI(QMainWindow):
                 '_strategy_stop_exit_immediately',
                 self.settings.value('stop_exit_immediately', True, type=bool)
             )
-            was_stop_requested = getattr(self, '_strategy_stop_requested', False)
+            framework = getattr(getattr(self, 'strategy_thread', None), 'framework', None)
+            was_stop_requested = (getattr(self, '_strategy_stop_requested', False)
+                                  or getattr(framework, 'cancelled_by_user', False) is True)
+            failed = getattr(self, '_strategy_failed', False) and not was_stop_requested
 
-            self.log_message("策略已停止" if was_stop_requested else "策略运行完成", "INFO")
+            self.log_message(
+                "策略已停止" if was_stop_requested
+                else "策略运行出错，已结束；原因见上面红色的错误信息" if failed
+                else "策略运行完成", "INFO")
             # 恢复界面状态
             self.start_action.setEnabled(True)
             self.stop_action.setEnabled(False)
 
             # 处理进度条 - 确保设置为100%并更新状态标签
             if self.get_run_mode() == "backtest":
-                if was_stop_requested:
-                    self.status_label.setText("策略已停止")
+                if was_stop_requested or failed:
+                    self._run_status_text = "策略已停止" if was_stop_requested else "回测出错，原因见系统日志"
                     self.hide_progress()
                 else:
-                    self.progress_bar.setValue(100)
-                    self.status_label.setText("回测完成")
-                    # 延迟隐藏进度条，让用户看到100%完成状态
-                    QTimer.singleShot(2000, lambda: self.hide_progress())
+                    self._run_status_text = "回测完成"
+                    self.progress_bar.setValue(100)  # 收尾时再隐藏，让用户看到100%完成状态
+                self.status_label.setText(self._run_status_text)
             else:
                 # 非回测模式直接隐藏
                 self.hide_progress()
@@ -3717,12 +3804,14 @@ class KhQuantGUI(QMainWindow):
 
             # 延迟处理策略结束逻辑，等待所有后续日志产生
             def finalize_strategy():
-                # 检查是否还在等待延迟处理（避免重复处理）
-                if not self.strategy_is_running:
+                # 已经处理过，或者处理前又开始了新的一次回测（那时已提前收尾）
+                if getattr(self, '_pending_run_finalize', None) is not finalize_strategy:
                     return
+                self._pending_run_finalize = None
 
                 # 清除策略运行状态标志
                 self.strategy_is_running = False
+                self.hide_progress()
 
                 # 清除回测开始时间记录
                 if hasattr(self, 'backtest_start_time'):
@@ -3740,11 +3829,11 @@ class KhQuantGUI(QMainWindow):
                         is_user_stopped = True
 
                     if not is_user_stopped:
-                        # 再次延迟一点时间确保所有日志都已收集
-                        QTimer.singleShot(200, self.display_delayed_logs)
+                        self.display_delayed_logs()
                     else:
                         # 直接清空延迟日志，不显示
-                        self.delayed_logs.clear()
+                        self.delayed_logs = []
+                        self._delayed_level_counts = {}
 
                 # 清理临时配置文件
                 temp_paths = [getattr(self, 'temp_config_path', None)]
@@ -3761,7 +3850,8 @@ class KhQuantGUI(QMainWindow):
                 self._strategy_stop_requested = False
                 self._strategy_stop_warning_shown = False
                 self._strategy_stop_exit_immediately = True
-                self.update_status("策略已停止运行" if was_stop_requested else "策略运行完成")
+                if not failed:
+                    self.update_status("策略已停止运行" if was_stop_requested else "策略运行完成")
                 self.set_t0_mode_display(False)
 
                 if was_stop_requested:
@@ -3775,6 +3865,7 @@ class KhQuantGUI(QMainWindow):
                     self._close_when_strategy_thread_exited()
 
             # 延迟2秒执行最终处理，给策略后续日志留出时间
+            self._pending_run_finalize = finalize_strategy
             QTimer.singleShot(0 if was_stop_requested else 2000, finalize_strategy)
 
         except Exception as e:
@@ -4057,18 +4148,9 @@ class KhQuantGUI(QMainWindow):
             return
             
         try:
-            # 从JSON文件加载配置
-            with open(file_path, 'r', encoding='utf-8') as f:
-                config = json.load(f)
-                
-            # 保存到实例变量
-            self.config = config
-            self.current_config_file = file_path  # 记录当前配置文件路径
+            config = self._apply_config_file(file_path)
             # 保存此次选择的配置文件路径
             self.settings.setValue('last_config_path', file_path)
-            
-            # 更新UI
-            self.update_ui_from_config()
             
             # 更新窗口标题，显示当前配置文件名
             file_name = os.path.basename(file_path)
@@ -4085,7 +4167,30 @@ class KhQuantGUI(QMainWindow):
                 self.show_internal_dir_warning(file_path, resolved_strategy_file)
             
         except Exception as e:
-            QMessageBox.critical(self, "加载失败", f"加载配置文件时出错: {str(e)}")
+            QMessageBox.critical(self, "加载失败", f"这个配置文件打不开，界面仍是原来的配置。\n\n{file_path}\n{e}")
+
+    def _apply_config_file(self, file_path):
+        """读取 .kh 并填到界面；读不了时抛出异常，界面和当前配置都保持原样。"""
+        # utf-8-sig：带 BOM 的 .kh 也能读
+        with open(file_path, 'r', encoding='utf-8-sig') as f:
+            try:
+                loaded = json.load(f)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"第 {e.lineno} 行第 {e.colno} 列附近格式不对：{e.msg}") from None
+        config = normalize_loaded_config(loaded)
+        previous = getattr(self, "config", None), getattr(self, "current_config_file", None)
+        self.config = config
+        self.current_config_file = file_path  # 记录当前配置文件路径
+        try:
+            self.update_ui_from_config()
+        except Exception:
+            self.config, self.current_config_file = previous
+            try:
+                self.update_ui_from_config()
+            except Exception:
+                logging.warning("恢复原来的配置时出错", exc_info=True)
+            raise
+        return config
 
     def auto_load_last_config(self):
         """自动加载上次使用的配置文件
@@ -4102,15 +4207,7 @@ class KhQuantGUI(QMainWindow):
                 return
 
             # 静默加载配置文件
-            with open(last_config_path, 'r', encoding='utf-8') as f:
-                config = json.load(f)
-
-            # 保存到实例变量
-            self.config = config
-            self.current_config_file = last_config_path
-
-            # 更新UI
-            self.update_ui_from_config()
+            self._apply_config_file(last_config_path)
 
             # 更新窗口标题
             file_name = os.path.basename(last_config_path)
@@ -4298,6 +4395,9 @@ class KhQuantGUI(QMainWindow):
         if "strategy_file" in self.config:
             self.strategy_path.setText(self.config["strategy_file"])
             
+        # 文件里没写的项恢复默认值，不能留着上一个策略的
+        self._reset_controls_missing_from_config()
+
         # 运行模式固定为回测，无需更新选择器
         self.config["run_mode"] = "backtest"
             
@@ -4393,12 +4493,15 @@ class KhQuantGUI(QMainWindow):
                     "back_ratio": "等比后复权"
                 }
                 self.adjust_selector.setCurrentText(dividend_map.get(data_config["dividend_type"], "前复权"))
+            self._unchecked_fields = {}  # 上一个配置取消过的字段不带过来
             if "fields" in data_config:
                 for field, cb in self.fields_checkboxes.items():
                     cb.setChecked(field in data_config["fields"])
             # 优先从stock_list加载，兼容stock_list_file
             if "stock_list" in data_config:
                 self.load_stock_list_from_config(data_config["stock_list"])
+            elif "stock_pool" in data_config:
+                self.load_stock_list_from_config(data_config["stock_pool"])
             elif "stock_list_file" in data_config:
                 # 兼容性处理：从旧的股票列表文件加载
                 try:
@@ -4415,6 +4518,60 @@ class KhQuantGUI(QMainWindow):
                 # 配置里没有股票池：清空界面，与实际运行时的空股票池一致
                 self.load_stock_list_from_config([])
 
+    def _reset_controls_missing_from_config(self):
+        """配置里没写的项，界面显示回测框架实际会用的默认值。"""
+        backtest = self.config.get("backtest")
+        backtest = backtest if isinstance(backtest, dict) else {}
+        data = self.config.get("data")
+        data = data if isinstance(data, dict) else {}
+        callback = self.config.get("market_callback")
+        callback = callback if isinstance(callback, dict) else {}
+        trigger = backtest.get("trigger")
+        trigger = trigger if isinstance(trigger, dict) else {}
+        if "start_time" not in backtest:
+            self.start_date.setDate(QDate(2024, 1, 1))
+        if "end_time" not in backtest:
+            self.end_date.setDate(QDate(2024, 12, 31))
+        if "init_capital" not in backtest:
+            self.initial_cash.setText("1000000")
+        if "min_volume" not in backtest:
+            self.min_volume.setText("100")
+        if "benchmark" not in backtest:
+            self.benchmark_input.setText("000300.SH")
+        if "type" not in trigger:
+            self.trigger_type_combo.setCurrentIndex(0)
+        if not trigger.get("custom_times"):
+            self.custom_times_edit.clear()
+        if "start_time" not in trigger:
+            self.start_time_edit.setTime(QTime(9, 30))
+        if "end_time" not in trigger:
+            self.end_time_edit.setTime(QTime(15, 0))
+        if "interval" not in trigger:
+            self.interval_spin.setValue(300)
+        if "daily_trigger_cap" not in trigger:
+            self.daily_trigger_cap_spin.setValue(1)
+        for prefix, checkbox, edit, hour in (
+            ("pre", self.pre_trigger_checkbox, self.pre_trigger_time, 8),
+            ("post", self.post_trigger_checkbox, self.post_trigger_time, 15),
+        ):
+            if f"{prefix}_market_enabled" not in callback:
+                checkbox.setChecked(False)
+            if f"{prefix}_market_time" not in callback:
+                edit.setTime(QTime(hour, 30))
+        if "kline_period" not in data:
+            self.period_selector.setCurrentText("1d")
+        if "dividend_type" not in data:
+            self.adjust_selector.setCurrentText("前复权")
+        if "fields" not in data:
+            for checkbox in self.fields_checkboxes.values():
+                checkbox.setChecked(True)
+
+    def _refresh_date_limits(self):
+        """起止日期最晚能选到今天。"""
+        today = QDate.currentDate()
+        if self.end_date.maximumDate() != today:
+            self.start_date.setMaximumDate(today)
+            self.end_date.setMaximumDate(today)
 
     def on_start_date_changed(self, date):
         """开始日期变化时更新结束日期的最小值"""
@@ -4477,7 +4634,10 @@ class KhQuantGUI(QMainWindow):
         code_to_name = {c: n for c, n in entries}
 
         # 1) 完整代码
-        if re.match(r'^\d{6}\.(SH|SZ)$', upper):
+        prefixed = re.match(r'^(SH|SZ|BJ)\.?(\d{6})$', upper)
+        if prefixed:
+            upper = f"{prefixed.group(2)}.{prefixed.group(1)}"
+        if re.match(r'^\d{6}\.(SH|SZ|BJ)$', upper):
             return upper, code_to_name.get(upper, "")
 
         # 2) 6 位纯数字（缺交易所后缀）—— 用本地列表补全
@@ -4490,7 +4650,7 @@ class KhQuantGUI(QMainWindow):
             QMessageBox.warning(
                 self, "格式错误",
                 f"未在本地股票列表中找到代码 {upper}，\n"
-                "请补全交易所后缀，例如 {0}.SZ 或 {0}.SH".format(upper))
+                "请补全交易所后缀，例如 {0}.SZ、{0}.SH 或 {0}.BJ".format(upper))
             return None, None
 
         # 3) 按名称解析
@@ -4591,8 +4751,8 @@ class KhQuantGUI(QMainWindow):
                 self.stock_list.setItem(row, 1, QTableWidgetItem(name))
 
                 # 如果该股票在删除集合中，从删除集合中移除（用户手动添加回来了）
-                if code in self.deleted_stocks:
-                    self.deleted_stocks.discard(code)
+                self.deleted_stocks.discard(code)
+                getattr(self, "_pool_added_codes", set()).discard(code)
 
                 # 选中新添加的行
                 self.stock_list.selectRow(row)
@@ -4608,8 +4768,8 @@ class KhQuantGUI(QMainWindow):
     def validate_stock_code(self, code):
         """验证股票代码格式"""
         import re
-        # 股票代码格式：6位数字.交易所代码
-        pattern = r'^\d{6}\.(SH|SZ)$'
+        # 股票代码格式：6位数字.交易所代码（含北交所）
+        pattern = r'^\d{6}\.(SH|SZ|BJ)$'
         return re.match(pattern, code) is not None
 
     def import_stocks(self):
@@ -4626,7 +4786,15 @@ class KhQuantGUI(QMainWindow):
             )
             
             if file_name:
-                rows = self._read_stock_rows_from_file(file_name)
+                from duckdb_storage.import_dialog_common import read_stock_code_file
+                names = dict(self._load_all_stock_entries())
+                rows = [(code, names.get(code, "--")) for code in read_stock_code_file(file_name)]
+                if not rows:
+                    QMessageBox.warning(
+                        self, "没有导入",
+                        f"没有在这个文件里找到股票代码：\n{file_name}\n\n"
+                        "请用 CSV 或 TXT，每行一只，例如 600000.SH 或 600000。")
+                    return
                 existing_codes = self._get_stock_table_codes()
                 rows_to_add = [
                     (code, name)
@@ -4646,7 +4814,6 @@ class KhQuantGUI(QMainWindow):
                 
         except Exception as e:
             error_msg = f"导入股票列表时出错: {str(e)}"
-            self.update_status(error_msg)
             logging.error(error_msg)
             QMessageBox.critical(self, "错误", error_msg)
 
@@ -4690,8 +4857,10 @@ class KhQuantGUI(QMainWindow):
 
     def clear_stock_list(self):
         """清空股票列表和取消所有股票池的勾选"""
-        # 清空股票列表
+        # 清空股票列表；之前单独删过的股票也不再记着，重新勾选股票池时要完整加回来
         self._set_stock_list_rows([])
+        self.deleted_stocks = set()
+        self._pool_added_codes = set()
         
         # 取消所有股票池的勾选
         for checkbox in self.pool_checkboxes.values():
@@ -4722,15 +4891,20 @@ class KhQuantGUI(QMainWindow):
                             for stock_code, stock_name in self._read_stock_rows_from_file(file_path, require_name=True)
                             if stock_code not in self.deleted_stocks
                         ]
+                        before = self._get_stock_table_codes()
                         added_count = self._append_stock_list_rows(rows)
+                        # 记住哪些是勾选股票池带进来的，取消勾选时只去掉这些
+                        self._pool_added_codes = getattr(self, "_pool_added_codes", set()) | {
+                            stock_code for stock_code, _ in rows if stock_code not in before
+                        }
                         
                         self.update_status(f"已添加{added_count}只股票")
                     else:
                         self.update_status(f"找不到股票列表文件: {file_path}")
                         logging.warning(f"找不到股票列表文件: {file_path}")
             else:
-                # 获取所有选中的股票池中的股票
-                stocks_to_keep = set()
+                # 其他仍然勾选的股票池里的股票
+                still_selected = set()
                 
                 # 遍历所有选中的股票池
                 for pool_code, checkbox in self.pool_checkboxes.items():
@@ -4739,14 +4913,24 @@ class KhQuantGUI(QMainWindow):
                         if pool_file:
                             file_path = self.get_data_path(pool_file)
                             if os.path.exists(file_path):
-                                for stock_code, stock_name in self._read_stock_rows_from_file(file_path, require_name=True):
-                                    if stock_code not in self.deleted_stocks:
-                                        stocks_to_keep.add((stock_code, stock_name))
-                
-                # 清空并重新填充表格
-                self._set_stock_list_rows(sorted(stocks_to_keep))
-                
-                self.update_status(f"更新后保留{len(stocks_to_keep)}只股票")
+                                still_selected.update(
+                                    stock_code for stock_code, _ in
+                                    self._read_stock_rows_from_file(file_path, require_name=True))
+
+                # 只去掉由股票池带进来的，自己添加的和配置里原有的保留
+                pool_added = getattr(self, "_pool_added_codes", set())
+                kept = []
+                for row in range(self.stock_list.rowCount()):
+                    code_item, name_item = self.stock_list.item(row, 0), self.stock_list.item(row, 1)
+                    stock_code = code_item.text().strip() if code_item else ""
+                    if stock_code in pool_added and stock_code not in still_selected:
+                        continue
+                    kept.append((stock_code, name_item.text() if name_item else ""))
+                removed = self.stock_list.rowCount() - len(kept)
+                self._pool_added_codes = pool_added & still_selected
+                self._set_stock_list_rows(kept)
+
+                self.update_status(f"已去掉 {removed} 只股票，列表还有 {len(kept)} 只")
                 
         except Exception as e:
             error_msg = f"更新股票池时出错: {str(e)}"
@@ -4805,22 +4989,19 @@ class KhQuantGUI(QMainWindow):
         self.update_fields_list(period)
 
     def update_fields_list(self, period):
-        """更新字段列表"""
-        selected_before = set()
-        try:
-            selected_before = {
-                field for field, cb in self.fields_checkboxes.items() if cb.isChecked()
-            }
-        except Exception:
-            selected_before = set()
+        """按数据周期重建字段勾选框。
 
-        configured_fields = None
-        try:
-            data_fields = (getattr(self, "config", {}) or {}).get("data", {}).get("fields")
-            if isinstance(data_fields, list) and data_fields:
-                configured_fields = set(data_fields)
-        except Exception:
-            configured_fields = None
+        tick 和 K 线的字段不同，各自记住取消了哪些：没碰过的字段一律勾选，
+        在 1m/5m/1d 之间切换不会改动已有的勾选。
+        """
+        kind = "tick" if period == "tick" else "kline"
+        old_kind = getattr(self, "_fields_kind", None)
+        if kind == old_kind:
+            return
+        unchecked = self.__dict__.setdefault("_unchecked_fields", {})
+        if old_kind:
+            unchecked[old_kind] = {f for f, cb in self.fields_checkboxes.items() if not cb.isChecked()}
+        self._fields_kind = kind
 
         # 清空现有的字段复选框
         for cb in self.fields_checkboxes.values():
@@ -4835,12 +5016,7 @@ class KhQuantGUI(QMainWindow):
         col = 0
         for field_code, field_name in fields.items():
             cb = QCheckBox(field_name)  # 使用中文显示
-            if configured_fields is not None:
-                cb.setChecked(field_code in configured_fields)
-            elif selected_before:
-                cb.setChecked(field_code in selected_before)
-            else:
-                cb.setChecked(True)  # 默认全选
+            cb.setChecked(field_code not in unchecked.get(kind, set()))
             
             self.fields_checkboxes[field_code] = cb  # 使用英文代码作为key
             self.fields_grid.addWidget(cb, row, col)
@@ -5011,7 +5187,8 @@ class KhQuantGUI(QMainWindow):
             
             # 检查是否是进度消息（仅更新进度条，不显示在日志中）
             # 仅当策略实际运行时才处理进度条相关的日志消息
-            if hasattr(self, 'strategy_is_running') and self.strategy_is_running and "进度" in message and "%" in message:
+            # 只认框架自己发的“回测进度: xx%”，策略里打印的“建仓进度 50%”照常显示
+            if hasattr(self, 'strategy_is_running') and self.strategy_is_running and message.startswith("回测进度") and "%" in message:
                 try:
                     # 尝试提取百分比数值
                     import re
@@ -5039,8 +5216,6 @@ class KhQuantGUI(QMainWindow):
             color = color_map.get(level, "#e8e8e8")
             
             # 格式化日志消息
-            formatted_message = f'<span style="color: {color}">[{current_time}] [{level}] {message}</span><br>'
-            
             # 在终端输出纯文本格式的日志
             print(f"[{current_time}] [{level}] {message}")
             
@@ -5090,142 +5265,95 @@ class KhQuantGUI(QMainWindow):
                         should_skip_gui_log = True
                         break
             
-            # 如果是需要跳过的日志，只存储但不显示在GUI上
+            # 错误一律显示；策略运行时只屏蔽字体、绘图库的杂音，
+            # “版本”“服务器”这类普通词很可能是策略自己打的日志
+            if should_skip_gui_log:
+                if level == "ERROR":
+                    should_skip_gui_log = False
+                elif getattr(self, 'strategy_is_running', False):
+                    should_skip_gui_log = any(
+                        word in message for word in ("findfont", "matplotlib", "font_manager", "FontProperties",
+                                                     "libpng warning", "iCCP", ".ttf", "Unknown property cursor"))
+
+            log_entry = {
+                'level': level,
+                'text': f"[{current_time}] [{level}] {message}",
+                'color': color,
+            }
+            delayed = getattr(self, 'delay_log_display', False) and getattr(self, 'strategy_is_running', False)
             if not should_skip_gui_log:
-                # 存储日志条目
-                log_entry = {
-                    'time': current_time,
-                    'level': level,
-                    'message': message,
-                    'formatted': formatted_message
-                }
+                # 存着供切换“日志类型过滤”时重新显示；只留最近的，长时间开着也不会越占越多
                 self.log_entries.append(log_entry)
-                
-                # 如果启用了延迟显示模式且策略正在运行，则添加到延迟日志队列
-                if hasattr(self, 'delay_log_display') and self.delay_log_display and hasattr(self, 'strategy_is_running') and self.strategy_is_running:
-                    self.delayed_logs.append(log_entry)
-                    return  # 不立即显示
-                
+                keep = max(20000, getattr(self, 'max_log_lines', 1000))
+                if len(self.log_entries) > keep + 1000:
+                    del self.log_entries[:-keep]
                 # 检查是否应该显示这条日志（根据过滤器设置）
-                if hasattr(self, 'log_filters') and level in self.log_filters and self.log_filters[level].isChecked():
-                    self._queue_log_display(formatted_message)
-            else:
-                # 即使是被跳过的系统日志，如果启用了延迟显示模式且策略正在运行，也要保存
-                if hasattr(self, 'delay_log_display') and self.delay_log_display and hasattr(self, 'strategy_is_running') and self.strategy_is_running:
-                    log_entry = {
-                        'time': current_time,
-                        'level': level,
-                        'message': message,
-                        'formatted': formatted_message
-                    }
-                    self.delayed_logs.append(log_entry)
-                
+                if delayed:
+                    self._remember_delayed_log(log_entry)
+                elif self._log_level_shown(level):
+                    self._queue_log_display(log_entry)
+
         except Exception as e:
             print(f"记录日志时出错: {str(e)}")
             import traceback
             print(traceback.format_exc())
 
-    def _queue_log_display(self, formatted_message):
-        """将日志HTML加入UI批量刷新队列，避免高频日志逐条重绘。"""
-        try:
-            if not hasattr(self, '_pending_log_html'):
-                self._pending_log_html = []
-            self._pending_log_html.append(formatted_message)
+    def _log_level_shown(self, level):
+        """这一级别的日志现在是否勾选显示。"""
+        checkbox = getattr(self, 'log_filters', {}).get(level)
+        return checkbox is not None and checkbox.isChecked()
 
-            if not getattr(self, '_log_flush_scheduled', False):
-                self._log_flush_scheduled = True
-                interval = getattr(self, '_log_display_interval_ms', 50)
-                QTimer.singleShot(interval, self._flush_pending_log_display)
-        except Exception as e:
-            print(f"加入日志刷新队列时出错: {str(e)}")
+    def _remember_delayed_log(self, log_entry):
+        """延迟显示模式下先记着；只会显示最近的“最大日志显示行数”条，更早的只计数，不一直占内存。"""
+        counts = self._delayed_level_counts
+        counts[log_entry['level']] = counts.get(log_entry['level'], 0) + 1
+        self.delayed_logs.append(log_entry)
+        keep = getattr(self, 'max_log_lines', 1000)
+        if len(self.delayed_logs) > keep + 1000:
+            del self.delayed_logs[:-keep]
+
+    def _insert_log_lines(self, lines):
+        """把 [(文字, 颜色), ...] 写进日志面板。
+
+        每条日志一个段落：以前全部拼在同一段里，行数上限不起作用，几千行后界面就会卡死。
+        按纯文字写入，“MA5<MA10”这样的内容不会被当成标签吞掉。
+        """
+        document = self.log_text.document()
+        document.setMaximumBlockCount(max(1, getattr(self, 'max_log_lines', 1000)))
+        bar = self.log_text.verticalScrollBar()
+        follow = bar.value() >= bar.maximum() - 2 * bar.singleStep()  # 正往上翻看时不拽回底部
+        cursor = QTextCursor(document)
+        cursor.beginEditBlock()
+        try:
+            for text, color in lines:
+                cursor.movePosition(QTextCursor.End)
+                if not document.isEmpty():
+                    cursor.insertBlock()
+                char_format = QTextCharFormat()
+                char_format.setForeground(QColor(color))
+                cursor.insertText(text.replace("\n", "\u2028"), char_format)
+        finally:
+            cursor.endEditBlock()
+        if follow:
+            bar.setValue(bar.maximum())
+
+    def _queue_log_display(self, log_entry):
+        """将日志加入UI批量刷新队列，避免高频日志逐条重绘。"""
+        self._pending_log_lines.append((log_entry['text'], log_entry['color']))
+        if not self._log_flush_scheduled:
+            self._log_flush_scheduled = True
+            QTimer.singleShot(self._log_display_interval_ms, self._flush_pending_log_display)
 
     def _flush_pending_log_display(self):
-        """批量刷新待显示日志，降低QTextEdit重排次数。"""
-        try:
-            self._log_flush_scheduled = False
-            if not hasattr(self, 'log_text') or not getattr(self, '_pending_log_html', None):
-                return
-
-            batch_size = getattr(self, '_log_display_batch_size', 200)
-            pending = self._pending_log_html
-            batch = pending[:batch_size]
-            del pending[:batch_size]
-
-            if batch:
-                self.log_text.setUpdatesEnabled(False)
-                cursor = self.log_text.textCursor()
-                cursor.movePosition(QTextCursor.End)
-                cursor.insertHtml(''.join(batch))
-                self.log_text.setTextCursor(cursor)
-                self._trim_log_lines()
-                self.log_text.verticalScrollBar().setValue(
-                    self.log_text.verticalScrollBar().maximum()
-                )
-                self.log_text.setUpdatesEnabled(True)
-
-            if pending:
-                self._log_flush_scheduled = True
-                interval = getattr(self, '_log_display_interval_ms', 50)
-                QTimer.singleShot(interval, self._flush_pending_log_display)
-        except Exception as e:
-            try:
-                if hasattr(self, 'log_text'):
-                    self.log_text.setUpdatesEnabled(True)
-            except Exception:
-                pass
-            print(f"批量刷新日志时出错: {str(e)}")
-
-    def _trim_log_lines(self):
-        """限制日志显示行数，删除最旧的日志行（批量处理以提高性能）"""
-        try:
-            # 获取最大行数设置
-            max_lines = getattr(self, 'max_log_lines', 1000)
-
-            # 使用计数器，避免每次日志都进行检查
-            # 每100条日志检查一次，减少性能开销
-            if not hasattr(self, '_log_trim_counter'):
-                self._log_trim_counter = 0
-            self._log_trim_counter += 1
-
-            # 每100条日志才检查一次（或者在第一条日志时检查）
-            if self._log_trim_counter < 100 and self._log_trim_counter > 1:
-                return
-            self._log_trim_counter = 0
-
-            # 获取当前文档的行数
-            document = self.log_text.document()
-            current_lines = document.blockCount()
-
-            # 设置缓冲区，超过最大行数+缓冲区时才删除
-            buffer_lines = 100
-            if current_lines > max_lines + buffer_lines:
-                # 一次性删除多余的行（包括缓冲区），避免频繁删除
-                lines_to_remove = current_lines - max_lines
-
-                # 获取文档游标
-                cursor = QTextCursor(document)
-                cursor.movePosition(QTextCursor.Start)
-
-                # 选择需要删除的行
-                for _ in range(lines_to_remove):
-                    cursor.movePosition(QTextCursor.Down, QTextCursor.KeepAnchor)
-                cursor.movePosition(QTextCursor.StartOfLine, QTextCursor.KeepAnchor)
-
-                # 删除选中的内容
-                cursor.removeSelectedText()
-
-                # 同时限制内存中的日志条目
-                if len(self.log_entries) > max_lines:
-                    self.log_entries = self.log_entries[-max_lines:]
-        except Exception as e:
-            # 静默处理错误，避免影响正常日志显示
-            pass
+        """批量刷新待显示日志；积压很多时只写得下的最近那些。"""
+        self._log_flush_scheduled = False
+        lines, self._pending_log_lines = self._pending_log_lines, []
+        if lines:
+            self._insert_log_lines(lines[-max(1, getattr(self, 'max_log_lines', 1000)):])
 
     def clear_log(self):
         """清空日志"""
-        if hasattr(self, '_pending_log_html'):
-            self._pending_log_html.clear()
-        self._log_flush_scheduled = False
+        self._pending_log_lines = []
         self.log_text.clear()
         self.log_entries = []
         self.log_message("日志已清空", "INFO")
@@ -5344,9 +5472,10 @@ class KhQuantGUI(QMainWindow):
                 self.log_message("股票池为空，跳过数据完整性检查", "WARNING")
                 return True
 
-            # 获取数据周期
-            period = cfg.get("data", {}).get("kline_period", "1d")
-            periods = [period]  # 只检查当前选择的周期
+            # 实际读取的周期由触发方式决定（自定义定时触发读 1 分钟线或 tick），按它检查
+            from khConfig import effective_data_period
+            period = effective_data_period(cfg)
+            periods = [period]
 
             # 准备检查列表和各股票对应的周期
             check_list = stock_list.copy()
@@ -5559,14 +5688,14 @@ class KhQuantGUI(QMainWindow):
             if benchmark_missing:
                 msg_lines.extend([
                     "⚠️ 警告：基准合约数据缺失！",
-                    f"基准合约 {benchmark} 的 {period} 周期数据不完整",
+                    f"基准合约 {benchmark} 的日线数据不完整",
                     "这将严重影响回测收益率计算和基准对比",
                     ""
                 ])
 
             msg_lines.extend([
                 f"检测到 {len(missing_stocks)} 只股票的 {period} 周期数据不完整",
-                f"共缺失约 {total_missing_days} 个交易日的数据",
+                f"各只股票缺失的交易日合计约 {total_missing_days} 天",
                 "",
                 f"时间范围: {start_date[:4]}-{start_date[4:6]}-{start_date[6:]} ~ {end_date[:4]}-{end_date[4:6]}-{end_date[6:]}",
                 "",
@@ -5701,7 +5830,7 @@ class KhQuantGUI(QMainWindow):
             dialog.deleteLater()
 
             if result["action"] == "open_data":
-                self._open_data_manager_for_supplement()
+                self.open_duckdb_viewer()
                 return False
             if result["action"] == "continue":
                 self.log_message("用户选择继续回测（数据可能不完整）", "WARNING")
@@ -5776,46 +5905,12 @@ class KhQuantGUI(QMainWindow):
         )
 
     def on_strategy_error(self, error_msg, error):
-        """策略错误处理"""
+        """策略出错：记下原因；线程随后会发完成信号，收尾由 on_strategy_finished 统一做。"""
+        self._strategy_failed = True
         try:
-            self.log_error(error_msg, error)
+            thread = getattr(self, 'strategy_thread', None)
+            self.log_error(error_msg, error, strategy_file=getattr(thread, 'strategy_file', None))
             self._maybe_hint_v3_debugging(error)
-            # 恢复界面状态
-            self.start_action.setEnabled(True)
-            self.stop_action.setEnabled(False)
-            
-            # 隐藏进度条
-            self.hide_progress()
-            self.status_label.setText("策略出错")
-            
-            # 延迟处理策略结束逻辑，即使出错也要等待可能的清理日志
-            def finalize_strategy_error():
-                # 检查是否还在等待延迟处理
-                if not self.strategy_is_running:
-                    return
-                    
-                # 清除策略运行状态标志
-                self.strategy_is_running = False
-                
-                # 如果启用了延迟显示，显示延迟的日志
-                if self.delay_log_display and self.delayed_logs:
-                    QTimer.singleShot(200, self.display_delayed_logs)
-                
-                # 清理临时配置文件
-                temp_paths = [getattr(self, 'temp_config_path', None)]
-                if hasattr(self, 'strategy_thread') and self.strategy_thread:
-                    temp_paths.extend(getattr(self.strategy_thread, 'temp_config_paths', []) or [])
-                for temp_path in dict.fromkeys([p for p in temp_paths if p]):
-                    if not os.path.exists(temp_path):
-                        continue
-                    try:
-                        os.remove(temp_path)
-                    except Exception as e:
-                        self.log_message(f"清理临时配置文件失败: {str(e)}", "WARNING")
-            
-            # 延迟1秒执行，出错时的后续日志通常较少
-            QTimer.singleShot(1000, finalize_strategy_error)
-                    
         except Exception as e:
             self.log_error("处理策略错误回调时出错", e)
 
@@ -5893,7 +5988,8 @@ class KhQuantGUI(QMainWindow):
             self.strategy_is_running = True
             
             # 清空之前的延迟日志
-            self.delayed_logs.clear()
+            self.delayed_logs = []
+            self._delayed_level_counts = {}
             
             # 发送一些测试日志，模拟策略运行中的日志
             self.log_message("模拟策略运行日志1 - 数据加载完成", "INFO")
@@ -5922,10 +6018,6 @@ class KhQuantGUI(QMainWindow):
             self.log_message("延迟显示功能未启用", "WARNING")
             self.log_message("如需测试延迟显示功能，请先在设置中启用'延迟显示日志'选项", "INFO")
         
-        # 测试HTML格式
-        current_time = datetime.now().strftime("%H:%M:%S")
-        self.log_text.moveCursor(self.log_text.textCursor().End)
-
     @pyqtSlot(str)
     def show_backtest_result(self, backtest_dir):
         """显示回测结果窗口"""
@@ -6198,7 +6290,8 @@ class KhQuantGUI(QMainWindow):
         stock_list = stock_list or []
         # 上一个策略里删掉的股票记录不再适用
         self.deleted_stocks = set()
-
+        self._pool_added_codes = set()
+            
         # 清空当前显示
         for cb in self.pool_checkboxes.values():
             was_blocked = cb.blockSignals(True)
@@ -6234,24 +6327,14 @@ class KhQuantGUI(QMainWindow):
 
     def refresh_log_display(self):
         """根据过滤设置重新显示日志"""
-        if hasattr(self, '_pending_log_html'):
-            self._pending_log_html.clear()
-        self._log_flush_scheduled = False
-
-        # 清空当前显示
+        self._pending_log_lines = []
         self.log_text.clear()
-        
+
         # 重新显示符合过滤条件的日志
-        for entry in self.log_entries:
-            level = entry['level']
-            if level in self.log_filters and self.log_filters[level].isChecked():
-                self.log_text.moveCursor(self.log_text.textCursor().End)
-                self.log_text.insertHtml(entry['formatted'])
-        
-        # 滚动到底部
-        self.log_text.verticalScrollBar().setValue(
-            self.log_text.verticalScrollBar().maximum()
-        )
+        shown = [(entry['text'], entry['color']) for entry in self.log_entries if self._log_level_shown(entry['level'])]
+        self._insert_log_lines(shown[-max(1, self.max_log_lines):])
+        bar = self.log_text.verticalScrollBar()
+        bar.setValue(bar.maximum())
 
     def show_settings(self):
         """显示设置对话框"""
@@ -6684,63 +6767,9 @@ class KhQuantGUI(QMainWindow):
             file_path += '.kh'
             
         try:
-            strategy_file_for_save = self._strategy_file_value_for_config(file_path)
+            config = self._write_config_file(file_path)
+            strategy_file_for_save = config["strategy_file"]
 
-            # 构建配置字典
-            config = {
-                "run_mode": self.get_run_mode(),
-                "account": {
-                    "account_id": self.settings.value('account_id', '8888888888'),
-                    "account_type": self.settings.value('account_type', 'STOCK')
-                },
-                "strategy_file": strategy_file_for_save,
-                "backtest": {
-                    "start_time": self.start_date.date().toString("yyyyMMdd"),
-                    "end_time": self.end_date.date().toString("yyyyMMdd"),
-                    "init_capital": float(self.initial_cash.text()),
-                    "min_volume": int(self.min_volume.text()),
-                    "benchmark": self.benchmark_input.text().strip(),
-                    "trade_cost": {
-                        "min_commission": float(self.min_commission.text()),
-                        "commission_rate": float(self.commission_rate.text()),
-                        "stamp_tax_rate": float(self.stamp_tax.text()),
-                        "flow_fee": float(self.flow_fee.text()),
-                        "slippage": self.get_slippage_settings()
-                    },
-                    "trigger": {
-                        "type": self.get_trigger_type(),
-                        "custom_times": self.get_custom_time_points(),
-                        "start_time": self.start_time_edit.time().toString("HH:mm:ss"),
-                        "end_time": self.end_time_edit.time().toString("HH:mm:ss"),
-                        "interval": self.interval_spin.value(),
-                        "daily_trigger_cap": self.daily_trigger_cap_spin.value()
-                    }
-                },
-                "data": {
-                    "kline_period": self.period_selector.currentText(),
-                    "dividend_type": self.get_dividend_type(),
-                    "fields": self.get_selected_fields(),
-                    "stock_list": self.get_stock_list()
-                },
-                "market_callback": {
-                    "pre_market_enabled": self.pre_trigger_checkbox.isChecked(),
-                    "pre_market_time": self.pre_trigger_time.time().toString("HH:mm:ss"),
-                    "post_market_enabled": self.post_trigger_checkbox.isChecked(),
-                    "post_market_time": self.post_trigger_time.time().toString("HH:mm:ss")
-                },
-                "risk": {
-                    "position_limit": 0.95,
-                    "order_limit": 100,
-                    "loss_limit": 0.1
-                }
-            }
-
-            config = self._prepare_config_for_save(config)
-            
-            # 保存为JSON文件
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(config, f, indent=4, ensure_ascii=False)
-                
             # 保存到实例变量中
             self.config = config
             self.current_config_file = file_path  # 记录当前配置文件路径
@@ -6764,10 +6793,57 @@ class KhQuantGUI(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "保存失败", f"保存配置文件时出错: {str(e)}")
 
+    def _write_config_file(self, file_path):
+        """按界面当前内容生成配置并写到 file_path，返回写入的配置。"""
+        config = {
+            "run_mode": self.get_run_mode(),
+            "account": {
+                "account_id": self.settings.value('account_id', '8888888888'),
+                "account_type": self.settings.value('account_type', 'STOCK'),
+            },
+            "strategy_file": self._strategy_file_value_for_config(file_path),
+            "backtest": {
+                "start_time": self.start_date.date().toString("yyyyMMdd"),
+                "end_time": self.end_date.date().toString("yyyyMMdd"),
+                "init_capital": self._input_number(self.initial_cash, "初始资金"),
+                "min_volume": self._input_number(self.min_volume, "最小交易量", integer=True),
+                "benchmark": self.benchmark_input.text().strip(),
+                "trade_cost": self._collect_trade_cost(),
+                "trigger": {
+                    "type": self.get_trigger_type(),
+                    "custom_times": self.get_custom_time_points(),
+                    "start_time": self.start_time_edit.time().toString("HH:mm:ss"),
+                    "end_time": self.end_time_edit.time().toString("HH:mm:ss"),
+                    "interval": self.interval_spin.value(),
+                    "daily_trigger_cap": self.daily_trigger_cap_spin.value(),
+                },
+            },
+            "data": {
+                "kline_period": self.period_selector.currentText(),
+                "dividend_type": self.get_dividend_type(),
+                "fields": self.get_selected_fields(),
+                "stock_list": self.get_stock_list(),
+            },
+            "market_callback": {
+                "pre_market_enabled": self.pre_trigger_checkbox.isChecked(),
+                "pre_market_time": self.pre_trigger_time.time().toString("HH:mm:ss"),
+                "post_market_enabled": self.post_trigger_checkbox.isChecked(),
+                "post_market_time": self.post_trigger_time.time().toString("HH:mm:ss"),
+            },
+            "risk": {"position_limit": 0.95, "order_limit": 100, "loss_limit": 0.1},
+        }
+        config = self._prepare_config_for_save(config)
+        text = json.dumps(config, indent=4, ensure_ascii=False)  # 先生成完整内容再写，出错时不会留下半个文件
+        with open(file_path, 'w', encoding='utf-8') as f:
+            f.write(text)
+        return config
+
     def _prepare_config_for_save(self, config):
         """Preserve explicit strategy overrides and drop runtime-only fields."""
         old_config = getattr(self, "config", {}) or {}
         prepared = preserve_strategy_runtime_blocks(config, old_config)
+        # 界面没有控件的键（策略参数、撮合设置等）原样保留
+        prepared = carry_unmanaged_config(prepared, old_config)
         old_backtest = old_config.get("backtest", {}) if isinstance(old_config, dict) else {}
         new_backtest = prepared.get("backtest", {})
         if isinstance(old_backtest, dict) and isinstance(new_backtest, dict):
@@ -6798,63 +6874,9 @@ class KhQuantGUI(QMainWindow):
                 return
                 
             try:
-                strategy_file_for_save = self._strategy_file_value_for_config(self.current_config_file)
+                config = self._write_config_file(self.current_config_file)
+                strategy_file_for_save = config["strategy_file"]
 
-                # 构建配置字典
-                config = {
-                    "run_mode": self.get_run_mode(),
-                    "account": {
-                        "account_id": self.settings.value('account_id', '8888888888'),
-                        "account_type": self.settings.value('account_type', 'STOCK')
-                    },
-                    "strategy_file": strategy_file_for_save,
-                    "backtest": {
-                        "start_time": self.start_date.date().toString("yyyyMMdd"),
-                        "end_time": self.end_date.date().toString("yyyyMMdd"),
-                        "init_capital": float(self.initial_cash.text()),
-                        "min_volume": int(self.min_volume.text()),
-                        "benchmark": self.benchmark_input.text().strip(),
-                        "trade_cost": {
-                            "min_commission": float(self.min_commission.text()),
-                            "commission_rate": float(self.commission_rate.text()),
-                            "stamp_tax_rate": float(self.stamp_tax.text()),
-                            "flow_fee": float(self.flow_fee.text()),
-                            "slippage": self.get_slippage_settings()
-                        },
-                        "trigger": {
-                            "type": self.get_trigger_type(),
-                            "custom_times": self.get_custom_time_points(),
-                            "start_time": self.start_time_edit.time().toString("HH:mm:ss"),
-                            "end_time": self.end_time_edit.time().toString("HH:mm:ss"),
-                            "interval": self.interval_spin.value(),
-                            "daily_trigger_cap": self.daily_trigger_cap_spin.value()
-                        }
-                    },
-                    "data": {
-                        "kline_period": self.period_selector.currentText(),
-                        "dividend_type": self.get_dividend_type(),
-                        "fields": self.get_selected_fields(),
-                        "stock_list": self.get_stock_list()
-                    },
-                    "market_callback": {
-                        "pre_market_enabled": self.pre_trigger_checkbox.isChecked(),
-                        "pre_market_time": self.pre_trigger_time.time().toString("HH:mm:ss"),
-                        "post_market_enabled": self.post_trigger_checkbox.isChecked(),
-                        "post_market_time": self.post_trigger_time.time().toString("HH:mm:ss")
-                    },
-                    "risk": {
-                        "position_limit": 0.95,
-                        "order_limit": 100,
-                        "loss_limit": 0.1
-                    }
-                }
-
-                config = self._prepare_config_for_save(config)
-                
-                # 保存到当前配置文件
-                with open(self.current_config_file, 'w', encoding='utf-8') as f:
-                    json.dump(config, f, indent=4, ensure_ascii=False)
-                    
                 # 保存到实例变量
                 self.config = config
                 
@@ -6894,131 +6916,26 @@ class KhQuantGUI(QMainWindow):
                 self.log_message("没有延迟日志需要显示", "INFO")
                 return
 
-            log_count = len(self.delayed_logs)
+            level_counts, self._delayed_level_counts = self._delayed_level_counts, {}
+            logs, self.delayed_logs = self.delayed_logs, []
+            log_count = sum(level_counts.values())
+            max_lines = max(1, getattr(self, 'max_log_lines', 1000))
+            logs = logs[-max_lines:]
 
-            # 统计各种级别的日志数量
-            level_counts = {}
-            for log_entry in self.delayed_logs:
-                level = log_entry['level']
-                level_counts[level] = level_counts.get(level, 0) + 1
-
-            # 显示开始信息和统计
-            self.log_message(f"开始显示{log_count}条延迟日志（分批加载中...）", "INFO")
-            stats_msg = "延迟日志统计: " + ", ".join([f"{level}={count}" for level, count in sorted(level_counts.items())])
-            self.log_message(stats_msg, "INFO")
-
-            # 保存日志副本并清空原队列
-            logs_to_display = self.delayed_logs.copy()
-            self.delayed_logs = []
-
-            # 应用最大日志行数限制
-            max_lines = getattr(self, 'max_log_lines', 1000)
-            if len(logs_to_display) > max_lines:
-                # 只保留最新的max_lines条日志
-                skipped_count = len(logs_to_display) - max_lines
-                logs_to_display = logs_to_display[-max_lines:]
-                self.log_message(f"为减轻UI负担，已跳过最早的 {skipped_count} 条日志，仅显示最新 {max_lines} 条", "WARNING")
-                log_count = max_lines
-
-            # 分批显示参数
-            batch_size = 500  # 每批显示的日志数量
-            self._delayed_logs_queue = logs_to_display
-            self._delayed_logs_index = 0
-            self._delayed_logs_total = log_count
-
-            # 添加分隔线标识延迟日志开始
-            separator_msg = f'<span style="color: #00FF00">[======== 以下是{log_count}条延迟显示的日志 ========]</span><br>'
-            self.log_text.moveCursor(QTextCursor.End)
-            self.log_text.insertHtml(separator_msg)
-
-            # 使用定时器分批加载
-            self._display_delayed_logs_batch(batch_size)
+            stats = "，".join(f"{level} {count} 条" for level, count in sorted(level_counts.items()))
+            skipped = log_count - len(logs)
+            note = f"，只显示最近 {len(logs)} 条（设置里可改“最大日志显示行数”）" if skipped > 0 else ""
+            self._flush_pending_log_display()
+            self._insert_log_lines(
+                [(f"======== 运行期间共 {log_count} 条日志：{stats}{note} ========", "#00FF00")]
+                + [(entry['text'], entry['color']) for entry in logs if self._log_level_shown(entry['level'])]
+                + [("======== 运行期间的日志显示完毕 ========", "#00FF00")]
+            )
+            bar = self.log_text.verticalScrollBar()
+            bar.setValue(bar.maximum())
 
         except Exception as e:
             self.log_error("显示延迟日志时出错", e)
-
-    def _display_delayed_logs_batch(self, batch_size=500):
-        """分批显示延迟日志"""
-        try:
-            if not hasattr(self, '_delayed_logs_queue') or self._delayed_logs_index >= len(self._delayed_logs_queue):
-                # 所有日志已显示完成
-                self._finish_delayed_logs_display()
-                return
-
-            # 获取当前批次的日志
-            start_idx = self._delayed_logs_index
-            end_idx = min(start_idx + batch_size, len(self._delayed_logs_queue))
-
-            # 禁用更新以提高性能
-            self.log_text.setUpdatesEnabled(False)
-
-            # 构建当前批次的HTML
-            html_content = ""
-            for i in range(start_idx, end_idx):
-                html_content += self._delayed_logs_queue[i]['formatted']
-
-            # 插入内容
-            cursor = self.log_text.textCursor()
-            cursor.movePosition(QTextCursor.End)
-            cursor.insertHtml(html_content)
-
-            # 重新启用更新
-            self.log_text.setUpdatesEnabled(True)
-
-            # 更新索引
-            self._delayed_logs_index = end_idx
-
-            # 计算进度
-            progress = int((end_idx / self._delayed_logs_total) * 100)
-
-            # 如果还有更多日志，使用定时器继续下一批
-            if self._delayed_logs_index < len(self._delayed_logs_queue):
-                # 更新状态（每隔几批更新一次，避免频繁更新）
-                if progress % 20 == 0 or end_idx == self._delayed_logs_total:
-                    self.status_label.setText(f"加载日志中... {progress}%")
-                # 使用定时器延迟执行下一批，让UI有机会响应
-                QTimer.singleShot(10, lambda: self._display_delayed_logs_batch(batch_size))
-            else:
-                self._finish_delayed_logs_display()
-
-        except Exception as e:
-            self.log_error("分批显示延迟日志时出错", e)
-            self._finish_delayed_logs_display()
-
-    def _finish_delayed_logs_display(self):
-        """完成延迟日志显示"""
-        try:
-            # 添加分隔线标识延迟日志结束
-            end_separator_msg = f'<span style="color: #00FF00">[======== 延迟日志显示完成 ========]</span><br>'
-            self.log_text.moveCursor(QTextCursor.End)
-            self.log_text.insertHtml(end_separator_msg)
-
-            # 滚动到底部
-            self.log_text.verticalScrollBar().setValue(
-                self.log_text.verticalScrollBar().maximum()
-            )
-
-            # 显示完成信息
-            total = getattr(self, '_delayed_logs_total', 0)
-            self.log_message(f"延迟日志显示完成，共显示{total}条日志", "INFO")
-            self.status_label.setText("日志加载完成")
-
-            # 清理临时变量
-            if hasattr(self, '_delayed_logs_queue'):
-                delattr(self, '_delayed_logs_queue')
-            if hasattr(self, '_delayed_logs_index'):
-                delattr(self, '_delayed_logs_index')
-            if hasattr(self, '_delayed_logs_total'):
-                delattr(self, '_delayed_logs_total')
-
-        except Exception as e:
-            self.log_error("完成延迟日志显示时出错", e)
-            
-        except Exception as e:
-            print(f"显示延迟日志时出错: {str(e)}")
-            import traceback
-            print(traceback.format_exc())
-            self.log_message(f"显示延迟日志时出错: {str(e)}", "ERROR")
 
     def hide_progress(self):
         """隐藏进度条"""

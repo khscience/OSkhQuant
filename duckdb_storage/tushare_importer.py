@@ -30,6 +30,7 @@ import requests
 
 from tushare_config import DEFAULT_TUSHARE_API_URL, normalize_tushare_api_url
 from security_type_utils import is_listed_fund_code, is_etf_code, is_convertible_bond_code
+from khTz import cn_today  # 按北京时间判断今天和收盘（2026-12-25）
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +131,14 @@ _PERMANENT_API_ERROR_MARKERS = (
     "无权限", "权限不足", "积分不足", "参数错误", "invalid parameter",
     "api_name不存在", "接口不存在", "不在积分档范围", "单独开通",
 )
+
+
+def is_permission_error(error: Exception) -> bool:
+    """积分不够或没开通这个接口；换一只股票再试结果也一样。"""
+    text = str(error or "")
+    return getattr(error, "code", "") == "PERMISSION_DENIED" or any(
+        mark in text for mark in ("权限", "积分", "单独开通")
+    )
 
 
 def _is_retryable_api_error(error: Exception) -> bool:
@@ -408,12 +417,19 @@ class TushareImporter:
                 ("daily", {"ts_code": "000001.SZ", "start_date": "20240102", "end_date": "20240102"}),
                 ("index_daily", {"ts_code": "000300.SH", "start_date": "20240102", "end_date": "20240102"}),
             )
+            endpoint = self.api_url or "Tushare 官方 HTTPS 接口"
             for api_name, params in checks:
-                frame = self._call(api_name, **params)
+                try:
+                    frame = self._call(api_name, **params)
+                except Exception as exc:
+                    if api_name == "index_daily" and is_permission_error(exc):
+                        # 120 积分的账号能下个股日线，不能因为指数没权限就整个不让用
+                        return True, (f"连接成功，个股日线可用；指数日线和复权因子需要约 2000 积分，"
+                                      f"这个账号没有权限（{endpoint}）")
+                    raise
                 if not isinstance(frame, pd.DataFrame) or frame.empty:
                     return False, f"连接失败: {api_name} 接口返回空数据"
 
-            endpoint = self.api_url or "Tushare 官方 HTTPS 接口"
             return True, f"连接成功，daily/index_daily 均可用（{endpoint}）"
             
         except Exception as e:
@@ -432,8 +448,8 @@ class TushareImporter:
         Returns:
             'YYYYMMDD' 格式字符串
         """
-        today     = datetime.date.today().strftime("%Y%m%d")
-        month_ago = (datetime.date.today() - datetime.timedelta(days=30)).strftime("%Y%m%d")
+        today     = cn_today().strftime("%Y%m%d")
+        month_ago = (cn_today() - datetime.timedelta(days=30)).strftime("%Y%m%d")
         
         method = "index_daily" if is_tushare_index_code(ts_code) else "daily"
         if is_convertible_bond_code(ts_code):

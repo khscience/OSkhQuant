@@ -17,14 +17,16 @@ import shutil
 import json
 import copy
 import pandas as pd
-from datetime import datetime
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Tuple
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QTableWidget,
     QTableWidgetItem, QPushButton, QLabel, QMessageBox, QHeaderView,
     QCheckBox, QLineEdit, QComboBox, QDateEdit, QGroupBox, QSplitter,
     QTextEdit, QProgressBar, QFileDialog, QTabWidget, QFrame, QDialog,
-    QStyledItemDelegate
+    QStyledItemDelegate, QApplication
 )
 from PyQt5.QtCore import Qt, QDate, pyqtSignal, QThread, pyqtSlot, QTimer, QRect, QEvent
 from PyQt5.QtGui import QFont, QIcon, QColor, QPainter
@@ -32,6 +34,8 @@ import csv
 import json
 import logging
 from khPathUtils import get_backtest_results_dir, get_backtest_results_dirs
+from khUiScale import DARK_SCROLLBAR_QSS
+from khUiScale import NumberItem
 
 
 _HISTORY_CACHE_VERSION = 2  # 2: 策略名称改为取 config.csv 里的策略文件名
@@ -128,54 +132,77 @@ class _ActionButtonDelegate(QStyledItemDelegate):
 class _HistoryScanThread(QThread):
     """后台扫描线程：解析所有回测结果目录。
 
-    目录数可能上千（每个目录要读1-2个CSV），同步执行会把主界面和
-    管理器窗口一起冻结十几秒，必须放后台线程。
+    目录可能上万个，又常在机械硬盘上（没读过的每秒只能读几十个），所以：缓存里有的先交给界面显示；
+    目录修改时间没变的不再逐个文件核对；其余从最新的开始读；中途关窗口也把读过的存进缓存。
     线程内只做文件IO和纯计算，不触碰任何Qt控件。
     """
     progress = pyqtSignal(int)        # 已处理的目录数
-    finished_scan = pyqtSignal(object)  # 解析结果、缓存和统计
+    partial = pyqtSignal(object)      # 还没扫完时先显示的结果
+    finished_scan = pyqtSignal(object)  # 解析结果和统计
     error = pyqtSignal(str)
+    WORKERS, CHUNK = 8, 64  # 机械硬盘上 8 线程约快一倍，再多没有用；每批之间检查是否要停
+    SETTLED_SECONDS = 86400  # 不完整的结果可能还在写，放过一天的才不再核对
 
-    def __init__(self, manager, result_dirs, cache_entries=None):
+    def __init__(self, manager, result_dirs):
         super().__init__(manager)
         self._manager = manager
-        self._result_dirs = result_dirs
-        self._cache_entries = cache_entries or {}
+        self._result_dirs = result_dirs  # [(目录名, 路径, 目录修改时间 ns)]，新的在前
+
+    @staticmethod
+    def _sorted(results) -> List[Dict]:
+        """按创建时间排序（最新的在前）"""
+        return sorted(results.values(), key=lambda x: x.get('create_time', ''), reverse=True)
+
+    def _check(self, item):
+        """核对一个目录，返回（键, 缓存条目或 None, 是否沿用缓存）。"""
+        key, dir_name, path, dir_mtime, old = item
+        if not os.path.isdir(path):
+            return key, None, False
+        fingerprint = self._manager.result_fingerprint(path)
+        hit = bool(old) and old.get("fingerprint") == fingerprint
+        result = old["result"] if hit else self._manager.parse_result_directory(path, dir_name)
+        entry = {"fingerprint": fingerprint, "dir_mtime": dir_mtime, "result": result} if result else None
+        return key, entry, hit
 
     def run(self):
         try:
-            data = []
-            refreshed_cache = {}
-            cache_hits = 0
-            for i, (_base_dir, dir_name, result_path) in enumerate(self._result_dirs):
-                if self.isInterruptionRequested():
-                    return
-                cache_key = os.path.normcase(os.path.abspath(result_path))
-                fingerprint = self._manager.result_fingerprint(result_path)
-                cached = self._cache_entries.get(cache_key) or {}
-                if cached.get("fingerprint") == fingerprint and isinstance(cached.get("result"), dict):
-                    result_info = dict(cached["result"])
-                    cache_hits += 1
+            cached = self._manager._load_history_cache()
+            data, fresh, todo, hits = {}, {}, [], 0
+            settled = (time.time() - self.SETTLED_SECONDS) * 1e9
+            for dir_name, path, dir_mtime in self._result_dirs:
+                key = os.path.normcase(os.path.abspath(path))
+                old = cached.get(key)
+                old = old if isinstance(old, dict) and isinstance(old.get("result"), dict) else None
+                if old:
+                    data[key] = old["result"]  # 先显示上次的，随后核对
+                if old and old.get("dir_mtime") == dir_mtime and (old["result"].get("is_valid") or dir_mtime < settled):
+                    fresh[key] = old
+                    hits += 1
                 else:
-                    result_info = self._manager.parse_result_directory(result_path, dir_name)
-                if result_info:
-                    data.append(result_info)
-                    refreshed_cache[cache_key] = {
-                        "fingerprint": fingerprint,
-                        "result": result_info,
-                    }
-                if (i + 1) % 100 == 0:
-                    self.progress.emit(i + 1)
-
-            # 按创建时间排序（最新的在前）
-            data.sort(key=lambda x: x.get('create_time', ''), reverse=True)
-            self.progress.emit(len(self._result_dirs))
-            self.finished_scan.emit({
-                "data": data,
-                "cache": refreshed_cache,
-                "cache_hits": cache_hits,
-                "scanned": len(self._result_dirs),
-            })
+                    todo.append((key, dir_name, path, dir_mtime, old))
+            if data and todo:
+                self.partial.emit(self._sorted(data))
+            done, shown_at, gap = hits, time.monotonic(), 1.0
+            with ThreadPoolExecutor(self.WORKERS) as pool:
+                for start in range(0, len(todo), self.CHUNK):
+                    if self.isInterruptionRequested():
+                        known = {key: old for key, _name, _path, _mtime, old in todo if old}
+                        self._manager._save_history_cache({**known, **fresh})
+                        return
+                    self.progress.emit(done)
+                    for key, entry, hit in pool.map(self._check, todo[start:start + self.CHUNK]):
+                        data.pop(key, None)
+                        if entry:
+                            data[key], fresh[key] = entry["result"], entry
+                        hits += hit
+                        done += 1
+                    if time.monotonic() - shown_at > gap:  # 间隔逐次拉长：重填表格会打断正在看的人
+                        self.partial.emit(self._sorted(data))
+                        shown_at, gap = time.monotonic(), gap * 5
+            self.progress.emit(done)
+            if todo or len(fresh) != len(cached):
+                self._manager._save_history_cache(fresh)
+            self.finished_scan.emit({"data": self._sorted(data), "cache_hits": hits, "scanned": len(self._result_dirs)})
         except Exception as e:
             logging.error(f"扫描回测结果目录线程出错: {e}", exc_info=True)
             self.error.emit(str(e))
@@ -196,6 +223,7 @@ class BacktestHistoryManager(QMainWindow):
         self._all_results_data = []
         self._scan_thread = None  # 后台扫描线程
         self._closing_after_scan = False
+        self._deleted_paths = set()  # 本次载入之后删掉的，扫描线程可能还会报上来
 
         self.init_ui()
         self.load_results()
@@ -213,11 +241,12 @@ class BacktestHistoryManager(QMainWindow):
                     if not self._closing_after_scan:
                         self._closing_after_scan = True
                         self.hide()
-                        self._scan_thread.finished.connect(self.close)
+                        self._scan_thread.finished.connect(self._close_after_scan)
                     event.ignore()
                     return
         except Exception as e:
             logging.warning(f"停止扫描线程时出错: {e}")
+        self._closing_after_scan = True  # 线程停下前报的最后一批可能这时才送到，不再往关掉的窗口里填
         try:
             self.results_table.setRowCount(0)
             self.results_data.clear()
@@ -225,7 +254,11 @@ class BacktestHistoryManager(QMainWindow):
         except Exception:
             pass
         event.accept()
-        
+
+    def _close_after_scan(self):
+        if self._closing_after_scan:  # 等线程停下的这几秒里又被打开过就不关了
+            self.close()
+
     def init_ui(self):
         """初始化用户界面"""
         # 设置窗口标题栏颜色（仅适用于Windows）
@@ -317,14 +350,15 @@ class BacktestHistoryManager(QMainWindow):
         toolbar_layout.addWidget(QLabel("搜索:"))
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("输入策略名称或日期范围...")
-        self.search_edit.textChanged.connect(self.filter_results)
+        self.search_edit.textChanged.connect(self._apply_filters)
         toolbar_layout.addWidget(self.search_edit)
         
         # 筛选下拉框
         toolbar_layout.addWidget(QLabel("筛选:"))
         self.filter_combo = QComboBox()
-        self.filter_combo.addItems(["全部", "最近7天", "最近30天", "最近90天", "自定义日期"])
-        self.filter_combo.currentTextChanged.connect(self.filter_by_date)
+        for text, days in (("全部", 0), ("最近7天", 7), ("最近30天", 30), ("最近90天", 90)):
+            self.filter_combo.addItem(text, days)
+        self.filter_combo.currentIndexChanged.connect(self._apply_filters)
         toolbar_layout.addWidget(self.filter_combo)
 
         self.show_invalid_checkbox = QCheckBox("显示不完整结果")
@@ -341,11 +375,6 @@ class BacktestHistoryManager(QMainWindow):
         """创建结果列表面板"""
         results_widget = QWidget()
         results_layout = QVBoxLayout(results_widget)
-        
-        # 标题
-        title_label = QLabel("回测历史结果")
-        title_label.setFont(QFont("Arial", 12, QFont.Bold))
-        results_layout.addWidget(title_label)
         
         # 创建表格
         self.results_table = QTableWidget()
@@ -373,29 +402,21 @@ class BacktestHistoryManager(QMainWindow):
         # 设置表格属性
         self.results_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.results_table.setAlternatingRowColors(True)
+        self.results_table.setWordWrap(False)  # 折行时长名字会整个掉到看不见的第二行，只剩省略号
         self.results_table.setSortingEnabled(True)
         
         # 设置列宽随窗口缩放
         header = self.results_table.horizontalHeader()
         
-        # 设置选择列为固定宽度
-        header.setSectionResizeMode(0, QHeaderView.Fixed)  # 选择列固定宽度
-        self.results_table.setColumnWidth(0, 80)
-        
-        # 操作列也设置为固定宽度
-        header.setSectionResizeMode(10, QHeaderView.Fixed)  # 操作列固定宽度
-        self.results_table.setColumnWidth(10, 320)
-        
-        # 创建时间列：不能用ResizeToContents——该模式下每次setItem都会触发
-        # 全表列宽扫描，数千行时填充耗时从0.1秒级恶化到20秒级（O(N²)）。
-        # 改为固定初始宽度，填充完成后再一次性按内容调整（见_fill_table_batch）
-        header.setSectionResizeMode(9, QHeaderView.Interactive)
-        self.results_table.setColumnWidth(9, 160)
-        
-        # 其他数据列设置为拉伸模式，随窗口大小等比例缩放
-        for col in range(1, 9):  # 列1-8设置为拉伸模式
-            header.setSectionResizeMode(col, QHeaderView.Stretch)
-            
+        header.setSectionResizeMode(0, QHeaderView.Fixed)  # 选择
+        header.setSectionResizeMode(10, QHeaderView.Fixed)  # 操作
+        self.results_table.setColumnWidth(0, 60)
+        self.results_table.setColumnWidth(10, 190)
+        # 策略名称占满剩余宽度，其余列填完后按内容调一次。不能用ResizeToContents——该模式下每次setItem都会
+        # 触发全表列宽扫描，数千行时填充耗时从0.1秒级恶化到20秒级（O(N²)）
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setResizeContentsPrecision(200)
+
         # 移除详情面板相关的信号连接
     def create_status_bar(self):
         """创建状态栏"""
@@ -411,8 +432,12 @@ class BacktestHistoryManager(QMainWindow):
         """加载回测结果（目录解析放后台线程，避免冻结主界面和本窗口）"""
         # 正在加载时忽略重复请求（例如打开窗口后立刻点刷新）
         if self._scan_thread is not None and self._scan_thread.isRunning():
+            if self._closing_after_scan:  # 上次关窗口时叫停的扫描还没停下，停下后重新载入
+                self._closing_after_scan = False
+                self._scan_thread.finished.connect(self.load_results)
             return
 
+        self._closing_after_scan = False
         self.status_label.setText("正在加载回测结果...")
         self.refresh_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
@@ -427,30 +452,30 @@ class BacktestHistoryManager(QMainWindow):
                 self.refresh_btn.setEnabled(True)
                 return
 
-            # 列出所有回测结果目录（仅listdir，开销小，留在主线程）
+            # 列出所有回测结果目录，新的在前（只列目录，开销小，留在主线程）
             result_dirs = []
             seen_paths = set()
             for base_dir in self.backtest_results_dirs:
                 try:
-                    for dir_name in os.listdir(base_dir):
-                        result_path = os.path.join(base_dir, dir_name)
-                        if not os.path.isdir(result_path):
-                            continue
-                        key = os.path.normcase(os.path.abspath(result_path))
-                        if key in seen_paths:
-                            continue
-                        seen_paths.add(key)
-                        result_dirs.append((base_dir, dir_name, result_path))
+                    with os.scandir(base_dir) as entries:
+                        for entry in entries:
+                            key = os.path.normcase(os.path.abspath(entry.path))
+                            if key in seen_paths or not entry.is_dir():
+                                continue
+                            seen_paths.add(key)
+                            result_dirs.append((entry.name, entry.path, entry.stat().st_mtime_ns))
                 except OSError as e:
                     logging.warning(f"读取回测结果目录失败 {base_dir}: {e}")
+            result_dirs.sort(key=lambda item: item[2], reverse=True)
 
             self.progress_bar.setMaximum(max(len(result_dirs), 1))
             self.progress_bar.setValue(0)
+            self._deleted_paths = set()
 
             # 解析交给后台线程，完成后回调 _on_scan_finished 更新表格
-            cache_entries = self._load_history_cache()
-            self._scan_thread = _HistoryScanThread(self, result_dirs, cache_entries)
+            self._scan_thread = _HistoryScanThread(self, result_dirs)
             self._scan_thread.progress.connect(self._on_scan_progress)
+            self._scan_thread.partial.connect(self._on_scan_partial)
             self._scan_thread.finished_scan.connect(self._on_scan_finished)
             self._scan_thread.error.connect(self._on_scan_error)
             self._scan_thread.finished.connect(self._on_scan_thread_finished)
@@ -465,14 +490,23 @@ class BacktestHistoryManager(QMainWindow):
     def _on_scan_progress(self, done):
         self.progress_bar.setValue(done)
 
+    def _set_results(self, data) -> List[Dict]:
+        """换上新的一批结果；扫描期间删掉的不再放回来。"""
+        self._all_results_data = [item for item in data if item.get("path") not in self._deleted_paths]
+        self._apply_result_visibility()
+        return self._all_results_data
+
+    def _on_scan_partial(self, data):
+        if self._closing_after_scan:
+            return
+        shown = self._set_results(data)
+        self.status_label.setText(f"已显示 {sum(item.get('is_valid', True) for item in shown)} 个结果，其余正在读取…")
+
     def _on_scan_finished(self, payload):
         """后台扫描完成，在主线程更新表格"""
         if self._closing_after_scan:
             return
-        data = list((payload or {}).get("data") or [])
-        self._all_results_data = data
-        self._save_history_cache((payload or {}).get("cache") or {})
-        self._apply_result_visibility()
+        data = self._set_results((payload or {}).get("data") or [])
         invalid_count = sum(not item.get("is_valid", True) for item in data)
         cache_hits = int((payload or {}).get("cache_hits", 0) or 0)
         dir_count = len(self.backtest_results_dirs)
@@ -498,14 +532,15 @@ class BacktestHistoryManager(QMainWindow):
         self.refresh_btn.setEnabled(True)
 
     def _apply_result_visibility(self, *_args):
-        """默认只展示完整结果；需要清理旧垃圾记录时可显式展开。"""
+        """默认只展示完整结果；需要清理旧垃圾记录时可显式展开。勾选和滚动位置保持不变。"""
+        checked = {self.results_data[i].get("path") for i in self._checked_data_indices() if i < len(self.results_data)}
         show_invalid = bool(getattr(self, 'show_invalid_checkbox', None) and
                             self.show_invalid_checkbox.isChecked())
         self.results_data = [
             item for item in self._all_results_data
             if show_invalid or item.get("is_valid", True)
         ]
-        self.update_results_table()
+        self.update_results_table(checked)
 
     @staticmethod
     def result_fingerprint(result_path: str):
@@ -788,7 +823,7 @@ class BacktestHistoryManager(QMainWindow):
     # 每批填充的行数：分批并在批间让出事件循环，保持界面响应
     _TABLE_FILL_BATCH = 500
 
-    def update_results_table(self):
+    def update_results_table(self, checked=()):
         """更新结果表格（分批填充；全部使用item而非单元格控件，
         setCellWidget在数千行时会让表格的每次几何更新都退化为O(总行数)）"""
         table = self.results_table
@@ -796,13 +831,14 @@ class BacktestHistoryManager(QMainWindow):
         self._fill_generation = getattr(self, '_fill_generation', 0) + 1
 
         # 填充期间禁用排序：排序开启时每次setItem都会触发重排
-        self._sorting_was_enabled = table.isSortingEnabled()
+        # 上一轮还没填完就开始这一轮时，排序正关着，沿用上一轮记下的
+        self._sorting_was_enabled = table.isSortingEnabled() or getattr(self, '_sorting_was_enabled', False)
         table.setSortingEnabled(False)
         table.setRowCount(len(self.results_data))
 
-        self._fill_table_batch(0, self._fill_generation)
+        self._fill_table_batch(0, self._fill_generation, checked)
 
-    def _fill_table_batch(self, start_row, generation):
+    def _fill_table_batch(self, start_row, generation, checked=()):
         """填充[start_row, start_row+批大小)的行，剩余部分排队到下一个事件循环"""
         if generation != getattr(self, '_fill_generation', 0):
             return  # 已有新一轮填充，本轮作废
@@ -817,7 +853,7 @@ class BacktestHistoryManager(QMainWindow):
                 # 选择框：用可勾选item代替QCheckBox控件
                 check_item = QTableWidgetItem()
                 check_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                check_item.setCheckState(Qt.Unchecked)
+                check_item.setCheckState(Qt.Checked if result.get('path') in checked else Qt.Unchecked)
                 table.setItem(row, 0, check_item)
 
                 # 填充数据
@@ -825,20 +861,15 @@ class BacktestHistoryManager(QMainWindow):
                 strategy_name = result.get('strategy_name', '')
                 if not is_valid:
                     strategy_name = f"⚠ 不完整 · {strategy_name or result.get('dir_name', '')}"
-                items = [
-                    strategy_name,
-                    result.get('start_date', ''),
-                    result.get('end_date', ''),
-                    f"{result.get('init_capital', 0):,.0f}",
-                    f"{result.get('final_asset', 0):,.0f}" if is_valid else "--",
-                    f"{result.get('total_return', 0):.2f}%" if is_valid else "--",
-                    f"{result.get('annual_return', 0):.2f}%" if is_valid else "--",
-                    f"{result.get('max_drawdown', 0):.2f}%" if is_valid else "--",
-                    result.get('create_time', ''),
-                ]
+                items = [strategy_name, result.get('start_date', ''), result.get('end_date', '')]
+                for key, form in (('init_capital', '{:,.0f}'), ('final_asset', '{:,.0f}'), ('total_return', '{:.2f}%'),
+                                  ('annual_return', '{:.2f}%'), ('max_drawdown', '{:.2f}%')):
+                    value = result.get(key, 0) if is_valid or key == 'init_capital' else None
+                    items.append(NumberItem("--" if value is None else form.format(value), value))
+                items.append(result.get('create_time', ''))
 
                 for col, item in enumerate(items, 1):
-                    cell = QTableWidgetItem(str(item))
+                    cell = item if isinstance(item, QTableWidgetItem) else QTableWidgetItem(str(item))
                     if col == 1:
                         # 策略名称item携带results_data索引：排序后行号会变，
                         # 操作按钮/批量删除必须通过该索引找到正确的数据
@@ -851,11 +882,16 @@ class BacktestHistoryManager(QMainWindow):
             table.setUpdatesEnabled(True)
 
         if end_row < len(self.results_data):
-            QTimer.singleShot(0, lambda: self._fill_table_batch(end_row, generation))
+            QTimer.singleShot(0, lambda: self._fill_table_batch(end_row, generation, checked))
         else:
+            self._apply_filters()
             table.setSortingEnabled(self._sorting_was_enabled)
-            # 全部填充完后一次性按内容调整创建时间列宽（单次O(N)扫描）
-            table.resizeColumnToContents(9)
+            for col in range(2, 10):
+                table.resizeColumnToContents(col)
+            # 窗口再窄也给策略名称留 240 像素，否则一屏省略号
+            others = sum(table.columnWidth(col) for col in range(11) if col != 1) + table.verticalHeader().width()
+            screen = QApplication.primaryScreen().availableGeometry().width()
+            self.setMinimumWidth(min(others + 300, screen - 40))
 
     def _data_index_for_row(self, row) -> int:
         """表格行号 -> results_data索引（排序后行号与数据顺序不再一致）"""
@@ -876,58 +912,43 @@ class BacktestHistoryManager(QMainWindow):
         elif action == "delete":
             self.delete_result(data_index)
             
-    def filter_results(self):
-        """根据搜索条件筛选结果"""
-        search_text = self.search_edit.text().lower()
-        
-        for row in range(self.results_table.rowCount()):
-            show_row = True
-            
-            if search_text:
-                # 检查策略名称和日期
-                strategy_name = self.results_table.item(row, 1)
-                start_date = self.results_table.item(row, 2)
-                end_date = self.results_table.item(row, 3)
-                
-                if not any(search_text in (item.text().lower() if item else '') 
-                          for item in [strategy_name, start_date, end_date]):
-                    show_row = False
-                    
-            self.results_table.setRowHidden(row, not show_row)
-            
-    def filter_by_date(self):
-        """根据日期筛选结果"""
-        filter_type = self.filter_combo.currentText()
-        
-        if filter_type == "全部":
-            for row in range(self.results_table.rowCount()):
-                self.results_table.setRowHidden(row, False)
-            return
-            
-        # 计算日期范围
-        now = datetime.now()
-        if filter_type == "最近7天":
-            cutoff_date = now - pd.Timedelta(days=7)
-        elif filter_type == "最近30天":
-            cutoff_date = now - pd.Timedelta(days=30)
-        elif filter_type == "最近90天":
-            cutoff_date = now - pd.Timedelta(days=90)
-        else:
-            return  # 自定义日期暂不实现
-            
-        for row in range(self.results_table.rowCount()):
-            data_index = self._data_index_for_row(row)
-            if data_index < len(self.results_data):
-                result = self.results_data[data_index]
-                try:
-                    create_time = datetime.strptime(result.get('create_time', ''), '%Y-%m-%d %H:%M:%S')
-                except ValueError:
-                    continue
-                show_row = create_time >= cutoff_date
-                self.results_table.setRowHidden(row, not show_row)
-                
+    def _apply_filters(self, *_args):
+        """按搜索文字和时间范围显示或隐藏行，两个条件同时起作用；重填表格后也要重做，隐藏是按行号记的。"""
+        search_text = self.search_edit.text().strip().lower()
+        days = self.filter_combo.currentData()
+        cutoff = (datetime.now() - timedelta(days=days)).strftime('%Y-%m-%d %H:%M:%S') if days else ""
+        table = self.results_table
+        table.setUpdatesEnabled(False)
+        try:
+            for row in range(table.rowCount()):
+                cells = [table.item(row, col) for col in (1, 2, 3, 9)]
+                if None in cells:
+                    continue  # 还没填到这一行
+                name, start, end, created = (cell.text() for cell in cells)
+                show = (not search_text or any(search_text in text.lower() for text in (name, start, end))) and created >= cutoff
+                if table.isRowHidden(row) == show:
+                    table.setRowHidden(row, not show)
+        finally:
+            table.setUpdatesEnabled(True)
 
-            
+    def _delete(self, results) -> None:
+        """删除结果目录并从列表里去掉；有删不掉的写明是哪个。"""
+        failed = []
+        for result in results:
+            try:
+                shutil.rmtree(result['path'])
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                failed.append(f"{result.get('strategy_name') or result['dir_name']}：{e.strerror or e}")
+                continue
+            self._deleted_paths.add(result['path'])
+        self._set_results(self._all_results_data)
+        if failed:
+            QMessageBox.critical(self, "错误", f"有 {len(failed)} 个没有删掉:\n" + "\n".join(failed[:10]))
+        else:
+            QMessageBox.information(self, "成功", f"已删除 {len(results)} 个回测结果")
+
     def delete_result(self, row):
         """删除单个回测结果"""
         if row < len(self.results_data):
@@ -935,7 +956,7 @@ class BacktestHistoryManager(QMainWindow):
             
             reply = QMessageBox.question(
                 self, "确认删除", 
-                f"确定要删除回测结果 '{result['strategy_name']}' 吗？\n\n"
+                f"确定要删除回测结果 '{result.get('strategy_name') or result['dir_name']}' 吗？\n\n"
                 f"回测期间: {result.get('start_date', 'N/A')} 至 {result.get('end_date', 'N/A')}\n"
                 f"此操作不可撤销！",
                 QMessageBox.Yes | QMessageBox.No,
@@ -943,17 +964,14 @@ class BacktestHistoryManager(QMainWindow):
             )
             
             if reply == QMessageBox.Yes:
-                try:
-                    shutil.rmtree(result['path'])
-                    self.load_results()  # 重新加载列表
-                    QMessageBox.information(self, "成功", "回测结果已删除")
-                except Exception as e:
-                    QMessageBox.critical(self, "错误", f"删除失败:\n{str(e)}")
+                self._delete([result])
                     
-    def _checked_data_indices(self) -> List[int]:
+    def _checked_data_indices(self, visible_only=False) -> List[int]:
         """返回所有勾选行对应的results_data索引（已处理排序后的行号错位）"""
         indices = []
         for row in range(self.results_table.rowCount()):
+            if visible_only and self.results_table.isRowHidden(row):
+                continue
             item = self.results_table.item(row, 0)
             if item is not None and item.checkState() == Qt.Checked:
                 indices.append(self._data_index_for_row(row))
@@ -961,34 +979,25 @@ class BacktestHistoryManager(QMainWindow):
 
     def delete_selected_results(self):
         """删除选中的回测结果"""
-        selected_indices = self._checked_data_indices()
+        # 只删看得见的：勾选之后又被搜索或时间筛掉的，不能不声不响地一起删
+        selected = [self.results_data[i] for i in self._checked_data_indices(visible_only=True) if i < len(self.results_data)]
+        hidden = len(self._checked_data_indices()) - len(selected)
+        kept = f"另有 {hidden} 个勾选的被当前搜索或筛选隐藏，不会删除。\n\n" if hidden else ""
 
-        if not selected_indices:
-            QMessageBox.information(self, "提示", "请先选择要删除的回测结果")
+        if not selected:
+            QMessageBox.information(self, "提示", kept.strip() or "请先选择要删除的回测结果")
             return
 
         reply = QMessageBox.question(
             self, "确认删除",
-            f"确定要删除选中的 {len(selected_indices)} 个回测结果吗？\n\n"
-            f"此操作不可撤销！",
+            f"确定要删除选中的 {len(selected)} 个回测结果吗？\n\n"
+            f"{kept}此操作不可撤销！",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No
         )
 
         if reply == QMessageBox.Yes:
-            try:
-                deleted_count = 0
-                for idx in selected_indices:
-                    if idx < len(self.results_data):
-                        result = self.results_data[idx]
-                        shutil.rmtree(result['path'])
-                        deleted_count += 1
-
-                self.load_results()  # 重新加载列表
-                QMessageBox.information(self, "成功", f"已删除 {deleted_count} 个回测结果")
-            except Exception as e:
-                QMessageBox.critical(self, "错误", f"删除失败:\n{str(e)}")
-                
+            self._delete(selected)
 
     def export_results(self):
         """导出回测结果"""
@@ -1051,8 +1060,7 @@ class BacktestHistoryManager(QMainWindow):
                 f"回测期间: {result.get('start_date', 'N/A')} 至 {result.get('end_date', 'N/A')}\n\n"
                 f"⚠️ 重要提醒：\n"
                 f"• 这将覆盖当前主界面的策略配置\n"
-                f"• 如果目标路径存在同名策略文件，将被覆盖\n"
-                f"• 建议在还原前备份当前的策略文件\n\n"
+                f"• 策略文件会换回当时的版本；现在的如有改动，会先另存一份\n\n"
                 f"是否继续还原？",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No
@@ -1066,6 +1074,27 @@ class BacktestHistoryManager(QMainWindow):
                     QMessageBox.critical(self, "错误", f"还原失败:\n{str(e)}")
                     logging.error(f"还原失败: {str(e)}")
                     
+    @staticmethod
+    def strategy_restore_target(config_dict):
+        """该次回测的策略文件原来放在哪；说不准（相对路径、目录已不在、来自别的系统）时返回空。"""
+        for key in ("strategy_path", "strategy_file"):
+            path = config_dict.get(key)
+            if not isinstance(path, str) or not os.path.isabs(path):
+                continue
+            if os.name == "nt" and not os.path.splitdrive(path)[0]:
+                continue
+            if os.path.isdir(os.path.dirname(path)):
+                return os.path.normpath(path)
+        return ""
+
+    @staticmethod
+    def file_differs(source, target):
+        """target 存在且内容和 source 不同。"""
+        if not os.path.exists(target):
+            return False
+        with open(source, "rb") as a, open(target, "rb") as b:
+            return a.read() != b.read()
+
     def restore_strategy_config(self, result):
         """还原策略配置"""
         result_path = result['path']
@@ -1091,18 +1120,29 @@ class BacktestHistoryManager(QMainWindow):
         
         # 还原策略文件
         original_strategy_file = config_dict.get('strategy_file', '')
+        strategy_to_use = ""  # 还原后主界面应使用的策略文件
         if original_strategy_file:
             # 查找备份的策略文件
-            strategy_filename = os.path.basename(original_strategy_file)
+            strategy_filename = re.split(r'[\\/]', str(original_strategy_file))[-1]
             backup_strategy_path = os.path.join(result_path, strategy_filename)
+            target_strategy_file = BacktestHistoryManager.strategy_restore_target(config_dict)
             
-            if os.path.exists(backup_strategy_path):
+            if os.path.exists(backup_strategy_path) and not target_strategy_file:
+                # 旧结果只记了相对路径，或结果来自另一台电脑：不去猜原来的位置，免得盖掉别的同名策略
+                strategy_to_use = os.path.abspath(backup_strategy_path)
+                restored_files.append(f"策略文件: {strategy_to_use}（没有找到原来的位置，直接使用结果目录里的这一份）")
+            elif os.path.exists(backup_strategy_path):
                 try:
-                    # 确保目标目录存在
-                    os.makedirs(os.path.dirname(original_strategy_file), exist_ok=True)
+                    original_strategy_file = target_strategy_file
+                    if BacktestHistoryManager.file_differs(backup_strategy_path, target_strategy_file):
+                        # 现在的策略和当时的不同：先另存一份再覆盖
+                        kept = f"{target_strategy_file}.bak_{datetime.now():%Y%m%d_%H%M%S}"
+                        shutil.copy2(target_strategy_file, kept)
+                        restored_files.append(f"覆盖前的策略另存为: {kept}")
                     
                     # 还原.py文件
                     shutil.copy2(backup_strategy_path, original_strategy_file)
+                    strategy_to_use = original_strategy_file
                     restored_files.append(f"策略文件: {original_strategy_file}")
                     logging.info(f"策略文件已还原: {original_strategy_file}")
                     
@@ -1115,10 +1155,10 @@ class BacktestHistoryManager(QMainWindow):
                         shutil.copy2(backup_kh_path, original_kh_path)
                         restored_files.append(f"配置文件: {original_kh_path}")
                         logging.info(f"策略配置文件已还原: {original_kh_path}")
-                    else:
-                        warnings.append(f"未找到备份的.kh文件: {backup_kh_path}")
                         
                 except Exception as e:
+                    # 原位置写不进去（只读、被占用等），仍按当时的代码运行
+                    strategy_to_use = strategy_to_use or os.path.abspath(backup_strategy_path)
                     warnings.append(f"还原策略文件时出错: {str(e)}")
                     logging.warning(f"还原策略文件时出错: {str(e)}")
             else:
@@ -1158,6 +1198,13 @@ class BacktestHistoryManager(QMainWindow):
                     logging.warning(f"读取.kh配置文件失败 {kh_file_path}: {str(e)}")
                     continue
         
+        if run_config is None:
+            warnings.append("这次回测没有留下完整配置，触发方式、股票池等请在主界面核对")
+        if strategy_to_use:
+            full_config_dict["strategy_file"] = strategy_to_use
+            if run_config is not None:
+                run_config["strategy_file"] = strategy_to_use
+
         # 尝试还原配置到界面
         config_restored = False
         if self.parent and hasattr(self.parent, 'restore_config_from_history'):
@@ -1259,6 +1306,10 @@ class BacktestHistoryManager(QMainWindow):
             border: 1px solid #555555;
             padding: 4px;
         }
+        QTableCornerButton::section {
+            background-color: #404040;
+            border: none;
+        }
         QPushButton {
             background-color: #0078d4;
             color: #ffffff;
@@ -1317,28 +1368,28 @@ class BacktestHistoryManager(QMainWindow):
             color: #ffffff;
             background-color: transparent;
         }
-        QCheckBox::indicator {
-            width: 32px;
-            height: 32px;
+        QCheckBox::indicator, QTableWidget::indicator {
+            width: 16px;
+            height: 16px;
             background-color: #404040;
             border: 1px solid #666666;
             border-radius: 2px;
         }
-        QCheckBox::indicator:unchecked {
+        QCheckBox::indicator:unchecked, QTableWidget::indicator:unchecked {
             background-color: #404040;
             border: 1px solid #666666;
         }
-        QCheckBox::indicator:checked {
+        QCheckBox::indicator:checked, QTableWidget::indicator:checked {
             background-color: #0078d4;
             border: 1px solid #0078d4;
-            image: url(data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTIiIGhlaWdodD0iMTIiIHZpZXdCb3g9IjAgMCAxMiAxMiIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPHBhdGggZD0iTTEwIDNMNC41IDguNUwyIDYiIHN0cm9rZT0id2hpdGUiIHN0cm9rZS13aWR0aD0iMiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+Cjwvc3ZnPgo=);
         }
-        QCheckBox::indicator:hover {
+        QCheckBox::indicator:hover, QTableWidget::indicator:hover {
             border: 1px solid #0078d4;
         }
         """
         
-        self.setStyleSheet(dark_style)
+        from duckdb_storage.import_dialog_common import _checkmark_rule  # 对勾要用图片文件，Qt 样式表不认内嵌的 svg
+        self.setStyleSheet(dark_style + DARK_SCROLLBAR_QSS + _checkmark_rule())
 
 
 if __name__ == "__main__":

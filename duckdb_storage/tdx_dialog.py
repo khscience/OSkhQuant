@@ -25,6 +25,7 @@ from PyQt5.QtWidgets import (
 from . import import_dialog_common as common
 from .tdx_common import (DEFAULT_WORKERS, MAX_WORKERS, TdxError, exclusive_lock, friendly_error, source_volume_unit, validate_symbol,
                          validate_target_root)
+from khTz import cn_now  # 按北京时间判断今天和收盘（2026-12-25）
 
 # ------------------------------------------------------------------ 股票池读取
 # 2026-11-15：原先借用 tx 导入窗口的同名函数；tx 入口去掉后搬到本模块。
@@ -284,7 +285,7 @@ class TdxImportThread(QThread):
         client = TdxClient(options['client_path'], folder)
         identity = str(Path(options['client_path']).resolve())
         client.cancelled = self.cancel_event.is_set
-        end = datetime.now() - timedelta(days=1)
+        end = cn_now() - timedelta(days=1)
         start = (end - timedelta(days=10)).strftime('%Y%m%d')
         end = end.strftime('%Y%m%d')
         with exclusive_lock('tdx-client:' + identity), client:

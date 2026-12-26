@@ -17,18 +17,149 @@ from PyQt5.QtGui import QColor, QIcon, QFont
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
+from matplotlib.collections import LineCollection, PolyCollection
 from matplotlib.patches import Rectangle
+from matplotlib.ticker import FuncFormatter
 import pandas as pd
 import numpy as np
 import os
+import re
 import sys
 from datetime import datetime, timedelta
+from khUiScale import DARK_SCROLLBAR_QSS
+from khUiScale import exact_chart
 
 # 设置matplotlib的字体和其他参数
 plt.rcParams['font.sans-serif'] = ['PingFang SC', 'Heiti SC', 'STHeiti', 'Arial Unicode MS', 'Microsoft YaHei', 'SimHei', 'DejaVu Sans']
 plt.rcParams['axes.unicode_minus'] = False
 plt.rcParams['font.family'] = 'sans-serif'
 plt.style.use('dark_background')
+
+
+def format_amount_tick(value, pos=None):
+    """金额类Y轴刻度缩写：超过万/亿用中文单位，避免"-12000"这类长数字
+    把轴标题挤出画布左边界。"""
+    av = abs(value)
+    if av >= 1e8:
+        return f"{value / 1e8:g}亿"
+    if av >= 1e4:
+        return f"{value / 1e4:g}万"
+    return f"{value:g}"
+
+
+UP_COLOR, DOWN_COLOR = '#F44336', '#4CAF50'  # 红涨绿跌
+
+
+def add_bars(ax, x, height, width=0.8, bottom=0.0, **style):
+    """一次画完所有柱子。ax.bar 每根柱子是一个图形对象，几千根时画一遍要两秒，鼠标一动界面就卡住。"""
+    x, height = np.asarray(x, dtype=float), np.asarray(height, dtype=float)
+    low = np.broadcast_to(np.asarray(bottom, dtype=float), x.shape)
+    left, right, high = x - width / 2, x + width / 2, low + height
+    corners = [(left, low), (left, high), (right, high), (right, low)]
+    # 描一圈细边：时间跨度长时一根柱子不到一个像素宽，只填色会淡得看不见
+    bars = PolyCollection(np.stack([np.column_stack(corner) for corner in corners], axis=1),
+                          linewidths=0.6, edgecolors='face', **style)
+    if np.ndim(bottom) == 0:
+        bars.sticky_edges.y.append(float(bottom))
+    ax.add_collection(bars)
+    ax.autoscale_view()
+    return bars
+
+
+def draw_candles(ax, kline_df, wick_width=1.0, min_body=0.001):
+    """画蜡烛图，横坐标是第几根。"""
+    open_p, high, low, close = (kline_df[name].to_numpy(dtype=float) for name in ('open', 'high', 'low', 'close'))
+    x = np.arange(len(kline_df))
+    colors = np.where(close >= open_p, UP_COLOR, DOWN_COLOR)
+    ax.add_collection(LineCollection(np.stack([np.column_stack([x, low]), np.column_stack([x, high])], axis=1),
+                                     colors=colors, linewidths=wick_width))
+    add_bars(ax, x, np.maximum(np.abs(close - open_p), min_body), 0.6, np.minimum(open_p, close), facecolors=colors)
+
+
+def draw_trade_marks(ax, kline_df, rows, side, size=7):
+    """在第 rows 根 K 线旁标买卖点：买入在下方橙色三角加 B，卖出在上方青色三角加 S。"""
+    if not len(rows):
+        return
+    buy = side == 'buy'
+    color, sign = ('#FF9800', -1) if buy else ('#00BCD4', 1)
+    bottom, top = ax.get_ylim()
+    y = kline_df['low' if buy else 'high'].to_numpy(dtype=float)[rows] + sign * (top - bottom) * 0.03
+    few = len(rows) <= 150  # 再多就叠成一片：去掉白边和字母，三角画小一点
+    ax.scatter(rows, y, marker='^' if buy else 'v', s=(size if few else size * 0.6) ** 2, color=color,
+               edgecolors='white', linewidths=0.8 if few else 0, zorder=4)
+    if few:
+        ax.scatter(rows, y + sign * (top - bottom) * 0.032, marker='$B$' if buy else '$S$', s=(size - 1.5) ** 2,
+                   color=color, linewidths=0.3, zorder=4)
+
+
+class HoverLayer:
+    """悬停提示单独一层：底图只画一次，鼠标移动时贴回底图、只重画提示，图再复杂也跟手。"""
+
+    def __init__(self, canvas):
+        self.canvas, self.artists, self.key, self._back = canvas, [], None, None
+        canvas.mpl_connect('draw_event', self._on_draw)
+        canvas.mpl_connect('figure_leave_event', lambda event: self.show(None))
+
+    def reset(self, *artists):
+        """底图重画前换成新的一组提示元素。"""
+        self.artists, self.key = list(artists), None
+        for artist in artists:
+            artist.set(animated=True, visible=False)
+        return artists
+
+    def show(self, key, place=None):
+        """key 是提示的内容标识，没变就不重画；None 表示收起。place 负责把元素摆好并设为可见。"""
+        if key == self.key:
+            return
+        self.key = key
+        for artist in self.artists:
+            artist.set_visible(False)
+        if key is not None:
+            place()
+        if self._back is None:
+            return
+        self.canvas.restore_region(self._back)
+        self._paint()
+        self.canvas.blit(self.canvas.figure.bbox)
+
+    def _on_draw(self, event):
+        self._back = self.canvas.copy_from_bbox(self.canvas.figure.bbox)
+        self._paint()
+
+    def _paint(self):
+        for artist in self.artists:
+            if artist.get_visible() and artist.axes is not None:
+                artist.axes.draw_artist(artist)
+
+
+def hover_box(ax, size=9):
+    """悬停提示框，内容和位置由调用方在显示时填。"""
+    return ax.annotate('', xy=(0, 0), xytext=(10, 10), textcoords='offset points', fontsize=size, color='#e8e8e8', zorder=100,
+                       bbox=dict(boxstyle='round,pad=0.5', facecolor='#1a1a1a', edgecolor='#606060', alpha=0.95))
+
+
+def place_hover_box(box, x, y, text):
+    """提示框放在点的右上方；点靠右或靠上时换到另一侧，不伸出图外。"""
+    ax = box.axes
+    fx, fy = ax.transAxes.inverted().transform(ax.transData.transform((x, y)))
+    box.set(text=text, visible=True, position=(-10 if fx > 0.7 else 10, -10 if fy > 0.6 else 10),
+            ha='right' if fx > 0.7 else 'left', multialignment='left', va='top' if fy > 0.6 else 'bottom')
+    box.xy = (x, y)
+
+
+def zoom_box(ax):
+    return ax.add_artist(Rectangle((0, 0), 0, 0, fill=False, edgecolor='#00BFFF', linestyle='--', linewidth=1.5))
+
+
+def held_market_values(daily_stats_df, stock_code):
+    """每日统计里这只股票每天的持仓市值 {YYYYMMDD: 市值}；旧结果没有持仓明细时为空。"""
+    if daily_stats_df is None or 'positions' not in daily_stats_df or 'date' not in daily_stats_df:
+        return {}
+    # 持仓列是字典的文字，数值可能写成 np.float64(…)；几千天逐行还原整个字典太慢，只取要的这一项
+    pattern = rf"'{re.escape(stock_code)}': \{{[^{{}}]*'market_value': (?:np\.float64\()?([-+.\deE]+)"
+    values = pd.to_numeric(daily_stats_df['positions'].astype(str).str.extract(pattern, expand=False), errors='coerce')
+    days = pd.to_datetime(daily_stats_df['date']).dt.strftime('%Y%m%d')
+    return {day: value for day, value in zip(days, values) if value == value}
 
 
 TRADE_FEE_FIELDS = ('commission', 'stamp_tax', 'transfer_fee', 'flow_fee')
@@ -180,7 +311,6 @@ class StockAnalysisWindow(QMainWindow):
 
     def _load_backtest_config(self):
         """读取回测配置"""
-        self.intraday_period = '1m'  # 日内周期，固定使用1分钟线
         self.start_time = ''
         self.end_time = ''
         self.dividend_type = 'front'
@@ -191,7 +321,6 @@ class StockAnalysisWindow(QMainWindow):
                 config_df = pd.read_csv(config_path, encoding='utf-8-sig')
                 if len(config_df) > 0:
                     row = config_df.iloc[0]
-                    # 日内图固定使用1分钟线，不受回测周期影响
                     self.start_time = str(row.get('start_time', ''))
                     self.end_time = str(row.get('end_time', ''))
                     self.dividend_type = str(row.get('dividend_type', 'front'))
@@ -369,7 +498,7 @@ class StockAnalysisWindow(QMainWindow):
 
         # 创建matplotlib图表
         self.figure = Figure(figsize=(10, 6), facecolor='#2d2d2d')
-        self.canvas = FigureCanvas(self.figure)
+        self.canvas = exact_chart(FigureCanvas(self.figure))
 
         # 创建子图 - 价格图占更大比例 (3:1)
         # 调整布局：增加顶部和左侧边距，确保标题和标签显示完整
@@ -392,18 +521,9 @@ class StockAnalysisWindow(QMainWindow):
         self._original_xlim_pnl = None
         self._original_ylim_pnl = None
 
-        # 框选缩放相关变量
-        self._zoom_rect = None
+        # 框选缩放的起点；提示框和框选的虚线框都在悬停层上
         self._zoom_start = None
-
-        # 悬停提示框
-        self._hover_annotation = self.ax_price.annotate(
-            '', xy=(0, 0), xytext=(10, 10),
-            textcoords='offset points',
-            bbox=dict(boxstyle='round,pad=0.5', facecolor='#1a1a1a', edgecolor='#606060', alpha=0.95),
-            fontsize=9, color='#e8e8e8', visible=False, zorder=100
-        )
-        self._last_hover_idx = None
+        self._hover = HoverLayer(self.canvas)
 
         # 连接鼠标事件
         self.canvas.mpl_connect('button_press_event', self._on_mouse_press)
@@ -419,7 +539,7 @@ class StockAnalysisWindow(QMainWindow):
         """画布大小改变时调整布局"""
         if event.width > 0 and event.height > 0:
             # 根据画布大小动态调整边距
-            left_margin = max(0.05, 50 / event.width)
+            left_margin = max(0.05, 62 * self.font_scale / event.width)  # 放得下“1.5万”这样的刻度和纵轴标题
             right_margin = 0.98
             width = right_margin - left_margin
 
@@ -439,59 +559,40 @@ class StockAnalysisWindow(QMainWindow):
 
     def _on_mouse_move(self, event):
         """鼠标移动事件 - 绘制框选矩形和悬停提示"""
-        # 处理框选
-        if self._zoom_start is not None and event.inaxes == self._zoom_start[2]:
-            ax = self._zoom_start[2]
-            x0, y0 = self._zoom_start[0], self._zoom_start[1]
-            x1, y1 = event.xdata, event.ydata
-
-            if x1 is not None and y1 is not None:
-                if self._zoom_rect is not None:
-                    self._zoom_rect.remove()
-                width = x1 - x0
-                height = y1 - y0
-                self._zoom_rect = Rectangle((x0, y0), width, height,
-                                             fill=False, edgecolor='#00BFFF',
-                                             linestyle='--', linewidth=1.5)
-                ax.add_patch(self._zoom_rect)
-                self.canvas.draw_idle()
+        if self._zoom_start is not None:
+            x0, y0, ax = self._zoom_start
+            if event.inaxes == ax:
+                x1, y1 = event.xdata, event.ydata
+                box = self._zoom_boxes[0 if ax == self.ax_price else 1]
+                self._hover.show(('框选', x1, y1), lambda: box.set(xy=(x0, y0), width=x1 - x0, height=y1 - y0, visible=True))
             return
 
-        # 处理悬停提示（仅在价格图上且不在框选时）
-        if event.inaxes == self.ax_price and self.daily_kline_df is not None and event.xdata is not None:
-            idx = int(round(event.xdata))
-            if 0 <= idx < len(self.daily_kline_df) and idx != self._last_hover_idx:
-                self._last_hover_idx = idx
-                row = self.daily_kline_df.iloc[idx]
-                date_str = pd.to_datetime(row['time']).strftime('%Y-%m-%d')
-                date_key = pd.to_datetime(row['time']).strftime('%Y%m%d')
+        # 悬停提示只在价格图上显示
+        idx = int(round(event.xdata)) if event.inaxes == self.ax_price and self.daily_kline_df is not None else -1
+        if 0 <= idx < (0 if self.daily_kline_df is None else len(self.daily_kline_df)):
+            self._hover.show(idx, lambda: place_hover_box(
+                self._hover_annotation, idx, self.daily_kline_df['high'].iloc[idx], self._daily_hover_text(idx)))
+        else:
+            self._hover.show(None)
 
-                # 构建提示信息
-                info_lines = [f"日期: {date_str}"]
-                info_lines.append(f"开: {row['open']:.3f}  高: {row['high']:.3f}")
-                info_lines.append(f"低: {row['low']:.3f}  收: {row['close']:.3f}")
-                change = (row['close'] - row['open']) / row['open'] * 100 if row['open'] != 0 else 0
-                change_color = '↑' if change >= 0 else '↓'
-                info_lines.append(f"涨跌: {change_color} {abs(change):.2f}%")
-
-                # 添加买卖信息
-                if date_key in self.daily_trades:
-                    trades = self.daily_trades[date_key]
-                    if trades.get('buys'):
-                        buy_info = [f"{t['volume']}股@{t['price']:.3f}" for t in trades['buys']]
-                        info_lines.append(f"买入: {', '.join(buy_info)}")
-                    if trades.get('sells'):
-                        sell_info = [f"{t['volume']}股@{t['price']:.3f}" for t in trades['sells']]
-                        info_lines.append(f"卖出: {', '.join(sell_info)}")
-
-                self._hover_annotation.set_text('\n'.join(info_lines))
-                self._hover_annotation.xy = (idx, row['high'])
-                self._hover_annotation.set_visible(True)
-                self.canvas.draw_idle()
-        elif self._hover_annotation.get_visible():
-            self._hover_annotation.set_visible(False)
-            self._last_hover_idx = None
-            self.canvas.draw_idle()
+    def _daily_hover_text(self, idx):
+        """某一天的提示内容。"""
+        row = self.daily_kline_df.iloc[idx]
+        day = pd.to_datetime(row['time'])
+        lines = [f"日期: {day:%Y-%m-%d}",
+                 f"开: {row['open']:.3f}  高: {row['high']:.3f}",
+                 f"低: {row['low']:.3f}  收: {row['close']:.3f}"]
+        prev_close = row.get('prev_close')  # 涨跌和前一交易日收盘比；没有前一天的数据时不显示
+        if prev_close is not None and prev_close == prev_close and prev_close != 0:
+            change = (row['close'] / prev_close - 1) * 100
+            lines.append(f"涨跌: {change:+.2f}%")
+        trades = self.daily_trades.get(f"{day:%Y%m%d}", {})
+        for key, name in (('buys', '买入'), ('sells', '卖出')):
+            items = trades.get(key) or []
+            lines += [f"{name}: {item['volume']}股@{item['price']:.3f}" for item in items[:5]]
+            if len(items) > 5:
+                lines.append(f"{name}: 当天共 {len(items)} 笔")
+        return '\n'.join(lines)
 
     def _on_mouse_release(self, event):
         """鼠标释放事件 - 完成框选缩放或点击打开日内图"""
@@ -503,10 +604,7 @@ class StockAnalysisWindow(QMainWindow):
         x0, y0 = self._zoom_start[0], self._zoom_start[1]
         x1, y1 = event.xdata, event.ydata
 
-        # 移除矩形
-        if self._zoom_rect is not None:
-            self._zoom_rect.remove()
-            self._zoom_rect = None
+        self._hover.show(None)  # 收起虚线框
 
         if x1 is None or y1 is None:
             self._zoom_start = None
@@ -556,7 +654,7 @@ class StockAnalysisWindow(QMainWindow):
 
     def _create_trades_table(self):
         """创建交易明细表格"""
-        group = QGroupBox("交易明细")
+        self.trades_group = group = QGroupBox("交易明细")
         group.setStyleSheet(f"""
             QGroupBox {{
                 font-size: {int(16 * self.font_scale)}px;
@@ -608,10 +706,8 @@ class StockAnalysisWindow(QMainWindow):
         header = self.trades_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.Interactive)
         header.setStretchLastSection(True)
-        column_widths = [150, 80, 90, 95, 115, 85, 105, 110, 105, 105, 125, 125, 130]
-        for column, width in enumerate(column_widths):
-            self.trades_table.setColumnWidth(column, int(width * self.font_scale))
         self.trades_table.setHorizontalScrollMode(QTableWidget.ScrollPerPixel)
+        self.trades_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.trades_table.verticalHeader().setVisible(False)
 
         layout.addWidget(self.trades_table)
@@ -646,6 +742,9 @@ class StockAnalysisWindow(QMainWindow):
         # 计算每笔交易的盈亏，同时获取最终持仓信息
         stock_trades, final_position, final_cost = self._calculate_trade_pnl(stock_trades)
 
+        # 先换成这只股票的日K线：旧结果没有持仓明细时，浮动盈亏要用它的收盘价
+        self.daily_kline_df = daily_kline_df = self._load_daily_kline(stock_code)
+
         # 更新统计信息（传入持仓信息用于计算未实现盈亏）
         self._update_stats(stock_trades, stock_code, final_position, final_cost)
 
@@ -657,10 +756,6 @@ class StockAnalysisWindow(QMainWindow):
 
         # 汇总每日交易
         self._summarize_daily_trades(stock_trades)
-
-        # 加载日K线数据
-        daily_kline_df = self._load_daily_kline(stock_code)
-        self.daily_kline_df = daily_kline_df
 
         # 更新图表（日K蜡烛图）
         self._update_chart(stock_trades, stock_code, daily_kline_df)
@@ -693,7 +788,7 @@ class StockAnalysisWindow(QMainWindow):
 
         self.kline_load_error = None
         try:
-            from khQTTools import khHistory
+            from khQTTools import kh_history_quiet, khHistory
 
             # 计算需要的K线数量
             start_dt = datetime.strptime(self.start_time, '%Y%m%d')
@@ -705,20 +800,22 @@ class StockAnalysisWindow(QMainWindow):
             fq = _dividend_type_to_fq(self.dividend_type)
 
             # 使用 khHistory 获取日K线
-            data = khHistory(
-                symbol_list=stock_code,
-                fields=['open', 'high', 'low', 'close', 'volume'],
-                bar_count=bar_count,
-                fre_step='1d',
-                current_time=query_end,
-                fq=fq
-            )
+            with kh_history_quiet():
+                data = khHistory(
+                    symbol_list=stock_code,
+                    fields=['open', 'high', 'low', 'close', 'volume'],
+                    bar_count=bar_count,
+                    fre_step='1d',
+                    current_time=query_end,
+                    fq=fq
+                )
 
             if data and stock_code in data:
                 df = data[stock_code].copy()
                 if not df.empty:
                     # 筛选回测日期范围（结束日按全天计算，保留 09:30 时间戳的结束日K线）
                     df['time'] = pd.to_datetime(df['time'])
+                    df['prev_close'] = df['close'].shift(1)
                     df = _filter_daily_kline_range(df, start_dt, end_dt)
                     df = df.reset_index(drop=True)
 
@@ -735,48 +832,37 @@ class StockAnalysisWindow(QMainWindow):
         return None
 
     def _load_intraday_kline(self, stock_code, date_str):
-        """加载日内分钟K线数据"""
+        """加载某一天的分钟K线，返回 (数据, 周期)；没有 1 分钟线时用 5 分钟线。"""
         # 复权方式与日线保持一致，并纳入缓存键，避免不同复权方式串用缓存
         fq = _dividend_type_to_fq(getattr(self, 'dividend_type', 'front'))
-        cache_key = f"{stock_code}_{date_str}_{self.intraday_period}_{fq}"
-        if cache_key in self.kline_cache:
-            return self.kline_cache[cache_key]
+        for period, bar_count in (('1m', 250), ('5m', 50)):  # 一天的根数，略多取一点
+            cache_key = f"{stock_code}_{date_str}_{period}_{fq}"
+            if cache_key in self.kline_cache:
+                return self.kline_cache[cache_key], period
+            try:
+                from khQTTools import kh_history_quiet, khHistory
 
-        try:
-            from khQTTools import khHistory
-
-            # 获取该日的分钟线数据
-            # khHistory 不包含 current_time；使用收盘后时间以保留 15:00 K线。
-            end_time = f"{date_str} 235959"
-
-            # 1分钟线一天大约240根
-            bar_count = 250
-
-            data = khHistory(
-                symbol_list=stock_code,
-                fields=['open', 'high', 'low', 'close', 'volume'],
-                bar_count=bar_count,
-                fre_step=self.intraday_period,
-                current_time=end_time,
-                fq=fq
-            )
-
-            if data and stock_code in data:
-                df = data[stock_code].copy()
+                # khHistory 不包含 current_time；使用收盘后时间以保留 15:00 K线。
+                with kh_history_quiet():
+                    data = khHistory(
+                        symbol_list=stock_code,
+                        fields=['open', 'high', 'low', 'close', 'volume'],
+                        bar_count=bar_count,
+                        fre_step=period,
+                        current_time=f"{date_str} 235959",
+                        fq=fq
+                    )
+                df = data[stock_code].copy() if data and stock_code in data else pd.DataFrame()
                 if not df.empty:
                     df['time'] = pd.to_datetime(df['time'])
-                    # 筛选当天数据
-                    target_date = datetime.strptime(date_str, '%Y%m%d').date()
-                    df = df[df['time'].dt.date == target_date]
-                    df = df.reset_index(drop=True)
+                    df = df[df['time'].dt.strftime('%Y%m%d') == date_str].reset_index(drop=True)
+                if not df.empty:
+                    self.kline_cache[cache_key] = df
+                    return df, period
+            except Exception as e:
+                logging.warning("加载 %s %s 的 %s 数据失败: %s", stock_code, date_str, period, e)
 
-                    if not df.empty:
-                        self.kline_cache[cache_key] = df
-                        return df
-        except Exception as e:
-            print(f"加载日内K线数据失败: {e}")
-
-        return None
+        return None, None
 
     def _calculate_trade_pnl(self, stock_trades):
         """计算每笔交易的盈亏
@@ -804,8 +890,8 @@ class StockAnalysisWindow(QMainWindow):
         total_cost = 0    # 持仓总成本（金额 + 手续费）
         cum_pnl = 0       # 累计已实现盈亏
 
-        for i in range(len(stock_trades)):
-            row = stock_trades.iloc[i]
+        results = []
+        for row in stock_trades.to_dict('records'):  # 逐行读写表格很慢，两万笔要十几秒
             action = row.get('action', '')
             volume = int(row.get('volume', 0))
             price = float(row.get('price', 0))
@@ -847,17 +933,13 @@ class StockAnalysisWindow(QMainWindow):
             # 总盈亏 = 累计已实现 + 浮动
             total_pnl = cum_pnl + unrealized_pnl
 
-            stock_trades.loc[i, 'pnl'] = pnl
-            stock_trades.loc[i, 'cum_pnl'] = cum_pnl
-            stock_trades.loc[i, 'unrealized_pnl'] = unrealized_pnl
-            stock_trades.loc[i, 'total_pnl'] = total_pnl
+            results.append((pnl, cum_pnl, unrealized_pnl, total_pnl))
 
+        stock_trades[['pnl', 'cum_pnl', 'unrealized_pnl', 'total_pnl']] = np.array(results, dtype=float)
         return stock_trades, position, total_cost
 
     def _update_stats(self, stock_trades, stock_code, final_position=0, final_cost=0):
         """更新统计信息"""
-        import numpy as np
-
         total_trades = len(stock_trades)
         buy_trades = len(stock_trades[stock_trades['action'] == 'buy'])
         sell_trades = len(stock_trades[stock_trades['action'] == 'sell'])
@@ -868,137 +950,78 @@ class StockAnalysisWindow(QMainWindow):
         else:
             realized_pnl = stock_trades['pnl'].sum()
 
-        # 计算未实现盈亏（如果有持仓）
+        # 未实现盈亏：用账户最后一天这只股票的市值；旧结果没有持仓明细时用日K线收盘价；都没有时为 None
         unrealized_pnl = 0
-        if final_position > 0 and self.daily_stats_df is not None and len(self.daily_stats_df) > 0:
-            # 从 positions 字段中获取该股票的市值
-            try:
-                if 'positions' in self.daily_stats_df.columns:
-                    last_positions = self.daily_stats_df['positions'].iloc[-1]
-                    if isinstance(last_positions, str):
-                        pos_dict = eval(last_positions)
-                    else:
-                        pos_dict = last_positions
-
-                    if stock_code in pos_dict:
-                        stock_pos = pos_dict[stock_code]
-                        # 使用 market_value - final_cost 计算浮动盈亏（与 summary 一致）
-                        if 'market_value' in stock_pos:
-                            market_value = float(stock_pos['market_value'])
-                            unrealized_pnl = market_value - final_cost
-            except Exception:
-                pass
-
-        # 如果未能从 positions 获取，使用 K线收盘价计算
-        if unrealized_pnl == 0 and final_position > 0:
-            if self.daily_kline_df is not None and len(self.daily_kline_df) > 0:
-                last_price = self.daily_kline_df['close'].iloc[-1]
-                market_value = final_position * last_price
-                unrealized_pnl = market_value - final_cost
-
-        # 总盈亏 = 已实现 + 未实现
-        total_pnl = realized_pnl + unrealized_pnl
+        if final_position > 0:
+            held = held_market_values(self.daily_stats_df, stock_code)
+            if held:
+                unrealized_pnl = held[max(held)] - final_cost
+            elif self.daily_kline_df is not None and len(self.daily_kline_df) > 0:
+                unrealized_pnl = final_position * self.daily_kline_df['close'].iloc[-1] - final_cost
+            else:
+                unrealized_pnl = None
 
         # 计算胜率 - 与回测结果窗口同一规则：按成交价计算，不赚不亏的卖出、
         # 无持仓的卖出不计入分母
         win_rate = _price_win_rate(stock_trades) * 100
 
-        # 格式化显示 - 红色代表盈利，绿色代表亏损
-        pnl_color = "#F44336" if total_pnl >= 0 else "#4CAF50"
+        def money(name, value):
+            """红色代表盈利，绿色代表亏损，零不着色"""
+            text = f"{name}: {value:+,.2f}" if round(value, 2) else f"{name}: 0.00"
+            color = UP_COLOR if round(value, 2) > 0 else DOWN_COLOR if round(value, 2) < 0 else None
+            return f"<span style='color: {color};'>{text}</span>" if color else text
 
         # 构建统计信息文本
         stats_text = f"共 {total_trades} 笔交易 (买入: {buy_trades}, 卖出: {sell_trades}) | "
-        stats_text += f"<span style='color: {pnl_color};'>总盈亏: {total_pnl:+,.2f}</span>"
-
-        # 如果有持仓，显示已实现和未实现盈亏
-        if final_position > 0:
-            realized_color = "#F44336" if realized_pnl >= 0 else "#4CAF50"
-            unrealized_color = "#F44336" if unrealized_pnl >= 0 else "#4CAF50"
-            stats_text += f" (<span style='color: {realized_color};'>已实现: {realized_pnl:+,.2f}</span>, "
-            stats_text += f"<span style='color: {unrealized_color};'>浮动: {unrealized_pnl:+,.2f}</span>)"
+        if unrealized_pnl is None:
+            stats_text += f"{money('已实现', realized_pnl)} | 仍持有 {final_position:,.0f}，没有日K线，算不出浮动盈亏"
+        else:
+            stats_text += money('总盈亏', realized_pnl + unrealized_pnl)  # 总盈亏 = 已实现 + 未实现
+            if final_position > 0:  # 如果有持仓，显示已实现和未实现盈亏
+                stats_text += f" ({money('已实现', realized_pnl)}, {money('浮动', unrealized_pnl)})"
 
         stats_text += f" | 胜率: {win_rate:.1f}%"
 
         self.stats_label.setText(stats_text)
 
+    MAX_TRADE_ROWS = 10000  # 明细表最多显示的笔数，与回测结果窗口一致
+
     def _update_trades_table(self, stock_trades):
         """更新交易明细表格"""
-        self.trades_table.setRowCount(len(stock_trades))
+        from khQTTools import determine_pool_type
 
-        for i, (idx, row) in enumerate(stock_trades.iterrows()):
-            # 交易时间
-            trade_datetime = pd.to_datetime(row.get('datetime', ''), errors='coerce')
-            if pd.isna(trade_datetime):
-                datetime_str = str(row.get('datetime', ''))
-            elif trade_datetime.time() == datetime.min.time():
-                datetime_str = trade_datetime.strftime('%Y-%m-%d')
-            else:
-                datetime_str = trade_datetime.strftime('%Y-%m-%d %H:%M:%S')
-            self.trades_table.setItem(i, 0, QTableWidgetItem(datetime_str))
-
-            # 交易方向 - 红色代表买入，蓝色代表卖出
-            action = row.get('action', '')
-            action_item = QTableWidgetItem("买入" if action == 'buy' else "卖出")
-            action_item.setForeground(QColor("#F44336" if action == 'buy' else "#2196F3"))
-            self.trades_table.setItem(i, 1, action_item)
-
-            # 成交价格
-            price = float(row.get('price', 0))
-            self.trades_table.setItem(i, 2, QTableWidgetItem(f"{price:.3f}"))
-
-            # 成交数量
-            volume = int(row.get('volume', 0))
-            self.trades_table.setItem(i, 3, QTableWidgetItem(f"{volume:,}"))
-
-            # 成交金额
-            amount = float(row.get('amount', 0))
-            self.trades_table.setItem(i, 4, QTableWidgetItem(f"{amount:,.2f}"))
-
-            # 手续费
-            commission = _trade_total_fee(row)
-            self.trades_table.setItem(i, 5, QTableWidgetItem(f"{commission:.2f}"))
-
-            # 已实现盈亏 - 红色代表盈利，绿色代表亏损
-            pnl = float(row.get('pnl', 0))
-            pnl_item = QTableWidgetItem(f"{pnl:+,.2f}")
-            pnl_item.setForeground(QColor("#F44336" if pnl >= 0 else "#4CAF50"))
-            self.trades_table.setItem(i, 6, pnl_item)
-
-            # 累计已实现 - 红色代表盈利，绿色代表亏损
-            cum_pnl = float(row.get('cum_pnl', 0))
-            cum_pnl_item = QTableWidgetItem(f"{cum_pnl:+,.2f}")
-            cum_pnl_item.setForeground(QColor("#F44336" if cum_pnl >= 0 else "#4CAF50"))
-            self.trades_table.setItem(i, 7, cum_pnl_item)
-
-            # 浮动盈亏 - 红色代表盈利，绿色代表亏损
-            unrealized_pnl = float(row.get('unrealized_pnl', 0))
-            unrealized_item = QTableWidgetItem(f"{unrealized_pnl:+,.2f}")
-            unrealized_item.setForeground(QColor("#F44336" if unrealized_pnl >= 0 else "#4CAF50"))
-            self.trades_table.setItem(i, 8, unrealized_item)
-
-            # 总盈亏 - 红色代表盈利，绿色代表亏损
-            total_pnl = float(row.get('total_pnl', 0))
-            total_pnl_item = QTableWidgetItem(f"{total_pnl:+,.2f}")
-            total_pnl_item.setForeground(QColor("#F44336" if total_pnl >= 0 else "#4CAF50"))
-            self.trades_table.setItem(i, 9, total_pnl_item)
-
-            # 持仓资金
-            market_value = float(row.get('market_value', 0.0)) if pd.notna(row.get('market_value')) else 0.0
-            market_value_item = QTableWidgetItem(f"{market_value:,.2f}")
-            market_value_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            self.trades_table.setItem(i, 10, market_value_item)
-
-            # 可用资金
-            cash = float(row.get('cash', 0.0)) if pd.notna(row.get('cash')) else 0.0
-            cash_item = QTableWidgetItem(f"{cash:,.2f}")
-            cash_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            self.trades_table.setItem(i, 11, cash_item)
-
-            # 总资产
-            total_asset = float(row.get('total_asset', 0.0)) if pd.notna(row.get('total_asset')) else 0.0
-            total_asset_item = QTableWidgetItem(f"{total_asset:,.2f}")
-            total_asset_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            self.trades_table.setItem(i, 12, total_asset_item)
+        table, total = self.trades_table, len(stock_trades)
+        decimals = determine_pool_type(stock_trades['code'].iloc[:1].tolist())[1] if 'code' in stock_trades else 3
+        rows = stock_trades.head(self.MAX_TRADE_ROWS)
+        self.trades_group.setTitle("交易明细" if total <= len(rows) else f"交易明细（只列前 {len(rows):,} 笔，共 {total:,} 笔，全部在 trades.csv）")
+        table.setUpdatesEnabled(False)
+        try:
+            table.setRowCount(len(rows))
+            for i, row in enumerate(rows.to_dict('records')):
+                when = pd.to_datetime(row.get('datetime', ''), errors='coerce')
+                if pd.isna(when):
+                    when_text = str(row.get('datetime', ''))
+                else:
+                    when_text = f"{when:%Y-%m-%d}" if when == when.normalize() else f"{when:%Y-%m-%d %H:%M:%S}"
+                buy = row.get('action', '') == 'buy'
+                cells = [(when_text, None), ("买入" if buy else "卖出", "#F44336" if buy else "#2196F3"),
+                         (f"{float(row.get('price', 0)):.{decimals}f}", None), (f"{int(row.get('volume', 0)):,}", None),
+                         (f"{float(row.get('amount', 0)):,.2f}", None), (f"{_trade_total_fee(row):.2f}", None)]
+                for name in ('pnl', 'cum_pnl', 'unrealized_pnl', 'total_pnl'):
+                    value = round(float(row.get(name, 0)), 2)  # 红赚绿亏，不赚不亏不上色
+                    cells.append((f"{value:+,.2f}" if value else "0.00", None if not value else UP_COLOR if value > 0 else DOWN_COLOR))
+                for name in ('market_value', 'cash', 'total_asset'):
+                    value = row.get(name, 0.0)
+                    cells.append((f"{float(value) if pd.notna(value) else 0.0:,.2f}", None))
+                for column, (text, color) in enumerate(cells):
+                    item = QTableWidgetItem(text)
+                    item.setTextAlignment(Qt.AlignCenter if column < 2 else Qt.AlignRight | Qt.AlignVCenter)
+                    if color:
+                        item.setForeground(QColor(color))
+                    table.setItem(i, column, item)
+            table.resizeColumnsToContents()  # 分钟策略的时间带时分秒，固定列宽会被截成省略号
+        finally:
+            table.setUpdatesEnabled(True)
 
     def _update_chart(self, stock_trades, stock_code, kline_df=None):
         """更新图表 - 绘制日K蜡烛图"""
@@ -1006,14 +1029,10 @@ class StockAnalysisWindow(QMainWindow):
         self.ax_price.clear()
         self.ax_pnl.clear()
 
-        # 重新创建悬停提示框（因为 clear() 会清除它）
-        self._hover_annotation = self.ax_price.annotate(
-            '', xy=(0, 0), xytext=(10, 10),
-            textcoords='offset points',
-            bbox=dict(boxstyle='round,pad=0.5', facecolor='#1a1a1a', edgecolor='#606060', alpha=0.95),
-            fontsize=9, color='#e8e8e8', visible=False, zorder=100
-        )
-        self._last_hover_idx = None
+        # clear() 会清掉提示框和框选的虚线框，重新建一组
+        self._hover_annotation = hover_box(self.ax_price)
+        self._zoom_boxes = (zoom_box(self.ax_price), zoom_box(self.ax_pnl))
+        self._hover.reset(self._hover_annotation, *self._zoom_boxes)
 
         if stock_trades.empty:
             self.canvas.draw()
@@ -1024,11 +1043,15 @@ class StockAnalysisWindow(QMainWindow):
 
         chart_title = f'{stock_code} 日K线 (框选放大/右键还原/点击日内)'
         if kline_df is not None and not kline_df.empty:
+            first_day, first_trade = pd.to_datetime(kline_df['time'].iloc[0]), pd.to_datetime(stock_trades['datetime'].iloc[0])
+            if first_trade.normalize() < first_day.normalize():
+                chart_title += f'  {first_day:%Y-%m-%d} 之前没有日K线'
+        if kline_df is not None and not kline_df.empty:
             kline_df = kline_df.reset_index(drop=True)
             n_bars = len(kline_df)
 
             # 绘制蜡烛图
-            self._draw_candlesticks(self.ax_price, kline_df)
+            draw_candles(self.ax_price, kline_df)
 
             # 设置Y轴范围（需要在标记买卖点之前）
             price_min = kline_df['low'].min()
@@ -1039,7 +1062,10 @@ class StockAnalysisWindow(QMainWindow):
             self.ax_price.set_xlim(-0.5, n_bars - 0.5)
 
             # 标记买卖点
-            self._draw_trade_markers(self.ax_price, kline_df, self.daily_trades)
+            days = pd.to_datetime(kline_df['time']).dt.strftime('%Y%m%d')
+            for key, side in (('buys', 'buy'), ('sells', 'sell')):
+                marked = {day for day, trades in self.daily_trades.items() if trades[key]}
+                draw_trade_marks(self.ax_price, kline_df, np.flatnonzero(days.isin(marked)), side)
 
             # 设置X轴标签
             self._set_daily_axis_labels(self.ax_price, kline_df)
@@ -1048,18 +1074,13 @@ class StockAnalysisWindow(QMainWindow):
             daily_total_pnl = self._calculate_daily_total_pnl(stock_trades, kline_df)
 
             if len(daily_total_pnl) > 0:
-                pnl_indices = list(range(len(daily_total_pnl)))
-                pnl_values = list(daily_total_pnl.values())
+                pnl_values = np.array(list(daily_total_pnl.values()), dtype=float)
+                pnl_indices = np.arange(len(pnl_values))
 
-                # 绘制总盈亏
-                self.ax_pnl.fill_between(pnl_indices, 0, pnl_values,
-                                         where=[p >= 0 for p in pnl_values],
-                                         color='#F44336', alpha=0.3, step='post')
-                self.ax_pnl.fill_between(pnl_indices, 0, pnl_values,
-                                         where=[p < 0 for p in pnl_values],
-                                         color='#4CAF50', alpha=0.3, step='post')
-                self.ax_pnl.step(pnl_indices, pnl_values, color='#FFA500', linewidth=2,
-                                label='总盈亏', where='post')
+                # 每天一格，和上面的 K 线对齐；正负分两次填色，切换的那天不留空
+                self.ax_pnl.fill_between(pnl_indices, 0, np.maximum(pnl_values, 0), color=UP_COLOR, alpha=0.3, step='mid', linewidth=0)
+                self.ax_pnl.fill_between(pnl_indices, 0, np.minimum(pnl_values, 0), color=DOWN_COLOR, alpha=0.3, step='mid', linewidth=0)
+                self.ax_pnl.step(pnl_indices, pnl_values, color='#FFA500', linewidth=2, label='总盈亏', where='mid')
             self.ax_pnl.axhline(y=0, color='#808080', linestyle='--', alpha=0.5)
             self._set_daily_axis_labels(self.ax_pnl, kline_df)
             # 盈亏图和 K 线图用同一横轴范围，同一天上下对齐（盈亏图默认会按数据自动留边）
@@ -1071,7 +1092,7 @@ class StockAnalysisWindow(QMainWindow):
             colors = ['#F44336' if action == 'buy' else '#2196F3'
                       for action in stock_trades['action']]
             self.ax_price.scatter(x_indices, trade_prices, c=colors, s=48, zorder=3)
-            self.ax_pnl.step(x_indices, total_pnl, color='#FFA500', linewidth=2, where='post')
+            self.ax_pnl.step(x_indices, total_pnl, color='#FFA500', linewidth=2, label='总盈亏', where='post')
             labels = [pd.to_datetime(value).strftime('%m-%d')
                       for value in stock_trades['datetime']]
             for ax in (self.ax_price, self.ax_pnl):
@@ -1095,6 +1116,7 @@ class StockAnalysisWindow(QMainWindow):
                                 color='#e8e8e8', fontsize=int(11 * self.font_scale), fontweight='bold', pad=8)
         self.ax_price.set_ylabel('价格', color='#a0a0a0', fontsize=int(10 * self.font_scale), labelpad=2)
 
+        self.ax_pnl.yaxis.set_major_formatter(FuncFormatter(format_amount_tick))
         self.ax_pnl.set_ylabel('盈亏', color='#a0a0a0', fontsize=int(9 * self.font_scale), labelpad=2)
         self.ax_pnl.legend(loc='upper left', fontsize=int(8 * self.font_scale))
 
@@ -1120,129 +1142,37 @@ class StockAnalysisWindow(QMainWindow):
 
         self.canvas.draw()
 
-    def _draw_candlesticks(self, ax, kline_df):
-        """绘制蜡烛图"""
-        width = 0.6
-        for idx, row in kline_df.iterrows():
-            open_p, high, low, close = row['open'], row['high'], row['low'], row['close']
-
-            # 涨跌颜色：红涨绿跌
-            if close >= open_p:
-                color = '#F44336'  # 红色
-                body_bottom = open_p
-                body_height = close - open_p
-            else:
-                color = '#4CAF50'  # 绿色
-                body_bottom = close
-                body_height = open_p - close
-
-            # 绘制影线
-            ax.plot([idx, idx], [low, high], color=color, linewidth=1)
-
-            # 绘制实体
-            rect = Rectangle((idx - width/2, body_bottom), width, max(body_height, 0.001),
-                             facecolor=color, edgecolor=color)
-            ax.add_patch(rect)
-
-    def _draw_trade_markers(self, ax, kline_df, daily_trades):
-        """绘制买卖点标记 - 简洁风格：小三角+字母"""
-        y_range = ax.get_ylim()
-        price_range = y_range[1] - y_range[0] if y_range[1] != y_range[0] else 1
-        offset = price_range * 0.03
-        text_offset = price_range * 0.015
-
-        # 配色方案：买入橙色，卖出青色
-        buy_color = '#FF9800'   # 橙色
-        sell_color = '#00BCD4'  # 青色
-
-        for idx, row in kline_df.iterrows():
-            date_str = pd.to_datetime(row['time']).strftime('%Y%m%d')
-
-            if date_str in daily_trades:
-                trades = daily_trades[date_str]
-                low_price = row['low']
-                high_price = row['high']
-
-                # 买入标记：向上三角 + B字母
-                if trades['buys']:
-                    marker_y = low_price - offset
-                    ax.plot(idx, marker_y, marker='^', markersize=7,
-                           color=buy_color, markeredgecolor='white', markeredgewidth=0.8)
-                    ax.text(idx, marker_y - text_offset, 'B', color=buy_color,
-                           fontsize=7, fontweight='bold', ha='center', va='top')
-
-                # 卖出标记：向下三角 + S字母
-                if trades['sells']:
-                    marker_y = high_price + offset
-                    ax.plot(idx, marker_y, marker='v', markersize=7,
-                           color=sell_color, markeredgecolor='white', markeredgewidth=0.8)
-                    ax.text(idx, marker_y + text_offset, 'S', color=sell_color,
-                           fontsize=7, fontweight='bold', ha='center', va='bottom')
-
     def _calculate_daily_total_pnl(self, stock_trades, kline_df):
-        """计算每日总盈亏（已实现+浮动），使用每日收盘价"""
-        from collections import OrderedDict
+        """每根日K线对应的总盈亏（已实现+浮动）{第几根: 总盈亏}。
 
-        daily_pnl = OrderedDict()  # {kline_idx: total_pnl}
-
-        # 按日期聚合交易，计算每日结束时的持仓和累计已实现盈亏
-        position = 0
-        total_cost = 0
-        cum_realized_pnl = 0
-
-        # 创建日期到K线索引的映射
-        kline_date_map = {}
-        for idx, row in kline_df.iterrows():
-            date_str = pd.to_datetime(row['time']).strftime('%Y%m%d')
-            kline_date_map[date_str] = idx
-
-        # 按日期分组交易
-        trade_by_date = {}
-        for _, trade in stock_trades.iterrows():
-            trade_date = pd.to_datetime(trade['datetime']).strftime('%Y%m%d')
-            if trade_date not in trade_by_date:
-                trade_by_date[trade_date] = []
-            trade_by_date[trade_date].append(trade)
-
-        # 遍历每个K线日期计算总盈亏
-        for idx, row in kline_df.iterrows():
-            date_str = pd.to_datetime(row['time']).strftime('%Y%m%d')
-            close_price = row['close']
-
-            # 处理当日交易
-            if date_str in trade_by_date:
-                for trade in trade_by_date[date_str]:
-                    action = trade['action']
-                    volume = trade['volume']
-                    price = trade['price']
-                    amount = trade['amount']
-                    commission = _trade_total_fee(trade)
-
-                    if action == 'buy':
-                        total_cost += amount + commission
-                        position += volume
-                    elif action == 'sell':
-                        if position > 0 and volume > 0:
-                            # 卖出量超过持仓时按持仓量计算，与逐笔盈亏表一致
-                            sell_vol = min(volume, position)
-                            sell_cost = (total_cost / position) * sell_vol
-                            pnl = amount * sell_vol / volume - sell_cost - commission
-                            cum_realized_pnl += pnl
-                            total_cost -= sell_cost
-                        position -= volume
-                        if position <= 0:
-                            position = 0
-                            total_cost = 0
-
-            # 计算当日收盘时的浮动盈亏
-            if position > 0:
-                market_value = position * close_price
-                unrealized_pnl = market_value - total_cost
-            else:
-                unrealized_pnl = 0
-
-            # 总盈亏 = 累计已实现 + 浮动
-            daily_pnl[idx] = cum_realized_pnl + unrealized_pnl
+        浮动部分用账户当天这只股票的市值，和上方的“总盈亏”是同一个数；分钟线和日线复权到不同日期时，
+        拿日线收盘价乘持仓会差出一个分红。没有持仓明细的旧结果才用日线收盘价。
+        """
+        held = held_market_values(getattr(self, 'daily_stats_df', None), stock_trades['code'].iloc[0]) if 'code' in stock_trades and len(stock_trades) else {}
+        trades = [(pd.to_datetime(trade['datetime']).strftime('%Y%m%d'), trade) for trade in stock_trades.to_dict('records')]
+        position = total_cost = cum_realized_pnl = done = 0
+        daily_pnl = {}
+        for idx, (when, close_price) in enumerate(zip(pd.to_datetime(kline_df['time']), kline_df['close'])):
+            day = when.strftime('%Y%m%d')
+            # 这一天及之前还没算进来的成交；成交当天缺日K线时并到下一根，不会漏掉
+            while done < len(trades) and trades[done][0] <= day:
+                trade = trades[done][1]
+                done += 1
+                volume, amount, fee = trade['volume'], trade['amount'], _trade_total_fee(trade)
+                if trade['action'] == 'buy':
+                    total_cost += amount + fee
+                    position += volume
+                elif trade['action'] == 'sell':
+                    if position > 0 and volume > 0:
+                        # 卖出量超过持仓时按持仓量计算，与 khTradeStats 一致
+                        sell_vol = min(volume, position)
+                        sell_cost = (total_cost / position) * sell_vol
+                        cum_realized_pnl += amount * sell_vol / volume - sell_cost - fee
+                        total_cost -= sell_cost
+                    position -= volume
+                    if position <= 0:
+                        position = total_cost = 0
+            daily_pnl[idx] = cum_realized_pnl + (held.get(day, position * close_price) - total_cost if position > 0 else 0)
 
         return daily_pnl
 
@@ -1256,7 +1186,9 @@ class StockAnalysisWindow(QMainWindow):
         step = max(1, n_points // n_labels)
 
         tick_positions = list(range(0, n_points, step))
-        tick_labels = [pd.to_datetime(kline_df.iloc[pos]['time']).strftime('%m-%d')
+        days = pd.to_datetime(kline_df['time'])
+        day_format = '%m-%d' if days.iloc[0].year == days.iloc[-1].year else '%Y-%m-%d'  # 跨年时带上年份
+        tick_labels = [days.iloc[pos].strftime(day_format)
                       for pos in tick_positions if pos < len(kline_df)]
 
         ax.set_xticks(tick_positions[:len(tick_labels)])
@@ -1268,25 +1200,26 @@ class StockAnalysisWindow(QMainWindow):
             return
 
         # 加载日内K线数据
-        intraday_df = self._load_intraday_kline(self.current_stock, date_str)
+        intraday_df, period = self._load_intraday_kline(self.current_stock, date_str)
 
         if intraday_df is None or intraday_df.empty:
+            day = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:]}"
             QMessageBox.warning(self, "数据缺失",
-                f"无法获取 {date_str} 的{self.intraday_period}分钟线数据。\n"
-                "请确保已下载该日期的分钟线数据。")
+                f"{self.current_stock} 在 {day} 没有 1 分钟线，也没有 5 分钟线。\n"
+                "先到“数据管理”补充这一天的分钟线，再点开日内图。")
             return
 
         # 创建日内图窗口
         dialog = IntradayChartDialog(
             self.current_stock, date_str, intraday_df,
             self.daily_trades.get(date_str, {'buys': [], 'sells': []}),
-            self.intraday_period, self.font_scale, self
+            period, self.font_scale, self
         )
         dialog.exec_()
 
     def _apply_dark_theme(self):
         """应用深色主题"""
-        self.setStyleSheet(f"""
+        self.setStyleSheet(DARK_SCROLLBAR_QSS + f"""
             QMainWindow {{
                 background-color: #2b2b2b;
             }}
@@ -1349,7 +1282,7 @@ class IntradayChartDialog(QDialog):
 
         # 创建matplotlib图表
         self.figure = Figure(figsize=(10, 5), facecolor='#2d2d2d')
-        self.canvas = FigureCanvas(self.figure)
+        self.canvas = exact_chart(FigureCanvas(self.figure))
 
         self.ax = self.figure.add_subplot(111)
         self.ax.set_position([0.06, 0.10, 0.92, 0.82])  # 调整位置确保标题和标签显示完整
@@ -1362,18 +1295,10 @@ class IntradayChartDialog(QDialog):
         self._original_xlim = self.ax.get_xlim()
         self._original_ylim = self.ax.get_ylim()
 
-        # 框选缩放相关变量
-        self._zoom_rect = None
+        # 框选缩放的起点；提示框和框选的虚线框都在悬停层上
         self._zoom_start = None
-
-        # 悬停提示框
-        self._hover_annotation = self.ax.annotate(
-            '', xy=(0, 0), xytext=(10, 10),
-            textcoords='offset points',
-            bbox=dict(boxstyle='round,pad=0.5', facecolor='#1a1a1a', edgecolor='#606060', alpha=0.95),
-            fontsize=9, color='#e8e8e8', visible=False, zorder=100
-        )
-        self._last_hover_idx = None
+        self._hover = HoverLayer(self.canvas)
+        self._hover_annotation, self._zoom_box = self._hover.reset(hover_box(self.ax), zoom_box(self.ax))
 
         # 保存K线数据用于悬停提示
         self._kline_df_indexed = self.kline_df.reset_index(drop=True)
@@ -1411,7 +1336,7 @@ class IntradayChartDialog(QDialog):
     def _on_canvas_resize(self, event):
         """画布大小改变时调整布局"""
         if event.width > 0 and event.height > 0:
-            left_margin = max(0.05, 50 / event.width)
+            left_margin = max(0.05, 62 * self.font_scale / event.width)  # 放得下“1.5万”这样的刻度和纵轴标题
             right_margin = 0.98
             width = right_margin - left_margin
             self.ax.set_position([left_margin, 0.10, width, 0.82])
@@ -1429,55 +1354,34 @@ class IntradayChartDialog(QDialog):
 
     def _on_mouse_move(self, event):
         """鼠标移动事件 - 框选和悬停提示"""
-        # 处理框选
-        if self._zoom_start is not None and event.inaxes == self.ax:
-            x0, y0 = self._zoom_start
-            x1, y1 = event.xdata, event.ydata
-            if x1 is not None and y1 is not None:
-                if self._zoom_rect is not None:
-                    self._zoom_rect.remove()
-                self._zoom_rect = Rectangle((x0, y0), x1 - x0, y1 - y0,
-                                             fill=False, edgecolor='#00BFFF',
-                                             linestyle='--', linewidth=1.5)
-                self.ax.add_patch(self._zoom_rect)
-                self.canvas.draw_idle()
+        inside = event.inaxes == self.ax
+        if self._zoom_start is not None:
+            if inside:
+                (x0, y0), x1, y1 = self._zoom_start, event.xdata, event.ydata
+                self._hover.show(('框选', x1, y1), lambda: self._zoom_box.set(xy=(x0, y0), width=x1 - x0, height=y1 - y0, visible=True))
             return
 
-        # 处理悬停提示
-        if event.inaxes == self.ax and event.xdata is not None:
-            idx = int(round(event.xdata))
-            if 0 <= idx < len(self._kline_df_indexed) and idx != self._last_hover_idx:
-                self._last_hover_idx = idx
-                row = self._kline_df_indexed.iloc[idx]
-                time_str = pd.to_datetime(row['time']).strftime('%H:%M')
+        idx = int(round(event.xdata)) if inside else -1
+        if 0 <= idx < len(self._kline_df_indexed):
+            self._hover.show(idx, lambda: place_hover_box(
+                self._hover_annotation, idx, self._kline_df_indexed['high'].iloc[idx], self._bar_hover_text(idx)))
+        else:
+            self._hover.show(None)
 
-                # 构建提示信息
-                info_lines = [f"时间: {time_str}"]
-                info_lines.append(f"开: {row['open']:.3f}  高: {row['high']:.3f}")
-                info_lines.append(f"低: {row['low']:.3f}  收: {row['close']:.3f}")
-                change = (row['close'] - row['open']) / row['open'] * 100 if row['open'] != 0 else 0
-                change_color = '↑' if change >= 0 else '↓'
-                info_lines.append(f"涨跌: {change_color} {abs(change):.2f}%")
+    def _bar_hover_text(self, idx):
+        """某一根分钟线的提示内容。"""
+        row = self._kline_df_indexed.iloc[idx]
+        lines = [f"时间: {pd.to_datetime(row['time']):%H:%M}",
+                 f"开: {row['open']:.3f}  高: {row['high']:.3f}",
+                 f"低: {row['low']:.3f}  收: {row['close']:.3f}"]
+        for key, name in (('buys', '买入'), ('sells', '卖出')):
+            lines += [f"{name}: {trade['volume']}股@{trade['price']:.3f}" for trade in self.trades.get(key, [])
+                      if self._bar_of(trade) == idx][:6]
+        return '\n'.join(lines)
 
-                # 检查该时间点是否有交易
-                kline_time = pd.to_datetime(row['time'])
-                for trade in self.trades.get('buys', []):
-                    trade_time = pd.to_datetime(trade['time'])
-                    if abs((trade_time - kline_time).total_seconds()) < 60:
-                        info_lines.append(f"买入: {trade['volume']}股@{trade['price']:.3f}")
-                for trade in self.trades.get('sells', []):
-                    trade_time = pd.to_datetime(trade['time'])
-                    if abs((trade_time - kline_time).total_seconds()) < 60:
-                        info_lines.append(f"卖出: {trade['volume']}股@{trade['price']:.3f}")
-
-                self._hover_annotation.set_text('\n'.join(info_lines))
-                self._hover_annotation.xy = (idx, row['high'])
-                self._hover_annotation.set_visible(True)
-                self.canvas.draw_idle()
-        elif self._hover_annotation.get_visible():
-            self._hover_annotation.set_visible(False)
-            self._last_hover_idx = None
-            self.canvas.draw_idle()
+    def _bar_of(self, trade):
+        """成交落在哪一根分钟线上：时间最近的那根，和图上的标记一致。"""
+        return int(np.abs(pd.to_datetime(self.kline_df['time']) - pd.to_datetime(trade['time'])).to_numpy().argmin())
 
     def _on_mouse_release(self, event):
         """鼠标释放事件"""
@@ -1486,9 +1390,7 @@ class IntradayChartDialog(QDialog):
             return
         x0, y0 = self._zoom_start
         x1, y1 = event.xdata, event.ydata
-        if self._zoom_rect is not None:
-            self._zoom_rect.remove()
-            self._zoom_rect = None
+        self._hover.show(None)  # 收起虚线框
         if x1 is None or y1 is None:
             self._zoom_start = None
             self.canvas.draw_idle()
@@ -1507,18 +1409,7 @@ class IntradayChartDialog(QDialog):
         if n_bars == 0:
             return
 
-        # 绘制蜡烛图
-        width = 0.6
-        for idx, row in kline_df.iterrows():
-            open_p, high, low, close = row['open'], row['high'], row['low'], row['close']
-            color = '#F44336' if close >= open_p else '#4CAF50'
-            body_bottom = min(open_p, close)
-            body_height = abs(close - open_p)
-
-            ax.plot([idx, idx], [low, high], color=color, linewidth=0.8)
-            rect = Rectangle((idx - width/2, body_bottom), width, max(body_height, 0.0001),
-                             facecolor=color, edgecolor=color)
-            ax.add_patch(rect)
+        draw_candles(ax, kline_df, wick_width=0.8, min_body=0.0001)
 
         # 获取价格范围用于计算标注偏移
         ax.set_xlim(-1, n_bars)
@@ -1529,34 +1420,9 @@ class IntradayChartDialog(QDialog):
         offset = price_range * 0.08
         ax.set_ylim(price_min - offset * 2, price_max + offset * 2)
 
-        # 标记买卖点 - 简洁风格：小三角+字母
-        kline_times = kline_df['time'].values
-        buy_color = '#FF9800'   # 橙色
-        sell_color = '#00BCD4'  # 青色
-        marker_offset = price_range * 0.04
-        text_offset = price_range * 0.02
-
-        for trade in self.trades.get('buys', []):
-            trade_time = pd.to_datetime(trade['time'])
-            time_diffs = abs(pd.to_datetime(kline_times) - trade_time)
-            closest_idx = time_diffs.argmin()
-            low_price = kline_df.iloc[closest_idx]['low']
-            marker_y = low_price - marker_offset
-            ax.plot(closest_idx, marker_y, marker='^', markersize=8,
-                   color=buy_color, markeredgecolor='white', markeredgewidth=0.8)
-            ax.text(closest_idx, marker_y - text_offset, 'B', color=buy_color,
-                   fontsize=8, fontweight='bold', ha='center', va='top')
-
-        for trade in self.trades.get('sells', []):
-            trade_time = pd.to_datetime(trade['time'])
-            time_diffs = abs(pd.to_datetime(kline_times) - trade_time)
-            closest_idx = time_diffs.argmin()
-            high_price = kline_df.iloc[closest_idx]['high']
-            marker_y = high_price + marker_offset
-            ax.plot(closest_idx, marker_y, marker='v', markersize=8,
-                   color=sell_color, markeredgecolor='white', markeredgewidth=0.8)
-            ax.text(closest_idx, marker_y + text_offset, 'S', color=sell_color,
-                   fontsize=8, fontweight='bold', ha='center', va='bottom')
+        # 标记买卖点
+        for key, side in (('buys', 'buy'), ('sells', 'sell')):
+            draw_trade_marks(ax, kline_df, np.array(sorted({self._bar_of(trade) for trade in self.trades.get(key, [])}), dtype=int), side, size=8)
 
         # 设置X轴标签
         n_labels = min(8, n_bars)

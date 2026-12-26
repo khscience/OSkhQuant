@@ -28,6 +28,7 @@ import numpy as np
 
 from .manager import DuckDBManager
 from .lock_retry import is_duckdb_lock_error
+from .stock_db import expand_tick_book_fields
 from .dividend_adjustment import select_dividend_fields
 
 
@@ -320,6 +321,13 @@ def _convert_time_to_xtdata_format(df: pd.DataFrame, period: str, keep_time_colu
 # 数据导入时会同时保存 none/front/back/front_ratio/back_ratio 五种复权数据
 
 
+def _tick_request(field_list, dividend_type, period):
+    """tick 没有复权价，一律读原始价；“委卖价”等盘口字段换成五档列名。其他周期原样返回。"""
+    if str(period or "").lower() != "tick":
+        return field_list, dividend_type
+    return expand_tick_book_fields(field_list), 'none'
+
+
 def get_market_data_ex(field_list: List[str],
                        stock_list: List[str],
                        period: str,
@@ -340,6 +348,7 @@ def get_market_data_ex(field_list: List[str],
     manager = _get_manager()
     result: Dict[str, pd.DataFrame] = {}
 
+    field_list, dividend_type = _tick_request(field_list, dividend_type, period)
     dt = dividend_type.lower() if dividend_type else 'none'
     query_fields = _build_dividend_query_fields(field_list, dt)
 
@@ -442,6 +451,7 @@ def get_market_data_ex_framework_raw(field_list: List[str],
     manager = _get_manager()
     result: Dict[str, pd.DataFrame] = {}
 
+    field_list, dividend_type = _tick_request(field_list, dividend_type, period)
     dt = dividend_type.lower() if dividend_type else 'none'
     query_fields = _build_dividend_query_fields(field_list, dt)
 

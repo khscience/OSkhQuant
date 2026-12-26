@@ -4,7 +4,7 @@ import sys
 from typing import Optional, List, Dict, Tuple
 
 from PyQt5.QtCore import QEvent, QObject, QSettings
-from PyQt5.QtWidgets import QAbstractScrollArea, QAbstractSpinBox, QApplication, QComboBox
+from PyQt5.QtWidgets import QAbstractScrollArea, QAbstractSpinBox, QApplication, QComboBox, QTableWidgetItem
 from PyQt5.QtGui import QFont, QFontDatabase
 
 DEFAULT_BASE_FONT_SIZE = 9
@@ -41,6 +41,20 @@ _STANDARD_BUTTON_TEXT_ZH = {
     "Reset": "重置",
     "Restore Defaults": "恢复默认值",
 }
+
+
+# 深色窗口的滚动条；不写 add-page/sub-page 的话 Windows 会画成白色棋盘格
+DARK_SCROLLBAR_QSS = """
+QScrollBar { background: #2b2b2b; border: none; margin: 0; }
+QScrollBar:vertical { width: 10px; }
+QScrollBar:horizontal { height: 10px; }
+QScrollBar::handle { background: #555555; border-radius: 5px; }
+QScrollBar::handle:hover { background: #666666; }
+QScrollBar::handle:vertical { min-height: 28px; }
+QScrollBar::handle:horizontal { min-width: 28px; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; border: none; background: none; }
+QScrollBar::add-page, QScrollBar::sub-page { background: none; }
+"""
 
 
 def _qt_translation_dirs() -> List[str]:
@@ -378,3 +392,28 @@ def install_wheel_guard(app: Optional[QApplication] = None) -> Optional[Unfocuse
     app.installEventFilter(guard)
     app.setProperty("kh_wheel_guard", guard)
     return guard
+
+
+class NumberItem(QTableWidgetItem):
+    """按数值排序的单元格；默认按文字排，9% 会排在 10% 前面。没有数值的排在最小一端。"""
+
+    def __init__(self, text, value=None):
+        super().__init__(text)
+        self.value = float("-inf") if value is None or value != value else float(value)
+
+    def __lt__(self, other):
+        return self.value < other.value if isinstance(other, NumberItem) else super().__lt__(other)
+
+
+def _whole_pixels(event):
+    figure = event.canvas.figure
+    figure.set_size_inches(figure.get_size_inches() + 1e-6, forward=False)
+
+
+def exact_chart(canvas):
+    """让 matplotlib 画布画满最后一列（行）像素，返回画布本身。
+
+    它把像素换成英寸再换回来，431 像素会变成 430.99999 取整成 430，图的右边缘就露出一列杂点。
+    """
+    canvas.mpl_connect('resize_event', _whole_pixels)
+    return canvas

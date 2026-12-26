@@ -1599,36 +1599,71 @@ class SettingsDialog(QDialog):
         self._persist_ui_font_scale()
         super().closeEvent(event)
             
+    def _read_numeric_inputs(self):
+        """读出并检查所有数字输入框；有不对的抛 ValueError，文字直接给用户看。"""
+        def number(edit, default, low, high, message, kind=int, auto=False):
+            text = edit.text().strip() or default
+            if auto and text.lower() == "auto":
+                return "auto"
+            try:
+                value = kind(text)
+            except ValueError:
+                raise ValueError(message) from None
+            if not low <= value <= high:
+                raise ValueError(message)
+            return str(value) if auto else value
+
+        number(self.risk_free_rate_edit, "", 0, 1, "无风险收益率应是0到1之间的数字", float)
+        return {
+            'max_log_lines': number(self.max_log_lines_edit, "", 100, 100000, "最大日志显示行数应是100到100000之间的整数"),
+            'participation_percent': number(self.participation_rate_edit, "", 0.1, 100, "市场参与率应在0.1%到100%之间", float),
+            'history_preload_days': number(self.perf_history_preload_edit, "300", 0, 2000, "历史预热天数应是0到2000之间的整数"),
+            'parquet_batch': number(self.perf_parquet_batch_edit, "auto", 1, 100000, "Parquet批大小应为 auto 或 1 到 100000 之间的整数", auto=True),
+            'parquet_workers': number(self.perf_parquet_workers_edit, "auto", 1, 64, "Parquet线程数应为 auto 或 1 到 64 之间的整数", auto=True),
+            'duckdb_batch': number(self.perf_batch_size_edit, "auto", 1, 100000, "DuckDB批大小应为 auto 或 1 到 100000 之间的整数", auto=True),
+            'read_workers': number(self.perf_workers_edit, "1", 1, 64, "并行读取线程数应是1到64之间的整数"),
+        }
+
     def save_settings(self):
         """保存设置"""
         try:
-            # 保存无风险收益率
-            risk_free_rate = self.risk_free_rate_edit.text().strip()
+            # 先把要填的内容全部检查一遍，都没问题才开始写，避免只存进去一半
             try:
-                risk_free_rate_value = float(risk_free_rate)
-                if risk_free_rate_value < 0 or risk_free_rate_value > 1:
-                    QMessageBox.warning(self, "警告", "无风险收益率应在0到1之间")
-                    return
-                self.settings.setValue('risk_free_rate', risk_free_rate)
-            except ValueError:
-                QMessageBox.warning(self, "警告", "无风险收益率必须是有效的数字")
+                numbers = self._read_numeric_inputs()
+            except ValueError as exc:
+                QMessageBox.warning(self, "警告", str(exc))
                 return
-                
+
+            duckdb_path = self.duckdb_path_edit.text().strip()
+            if not duckdb_path:
+                QMessageBox.warning(self, "警告", "还没有设置 DuckDB 数据路径。\n请先点击「浏览」设置路径。")
+                return
+            try:
+                duckdb_path, created_duckdb_dir = self._normalize_and_create_duckdb_path(duckdb_path)
+                self.duckdb_path_edit.setText(duckdb_path)
+                if created_duckdb_dir:
+                    QMessageBox.information(
+                        self,
+                        "已创建DuckDB数据目录",
+                        f"您输入的DuckDB数据路径不存在，软件已自动创建：\n{duckdb_path}"
+                    )
+            except Exception as exc:
+                QMessageBox.critical(
+                    self,
+                    "创建DuckDB数据目录失败",
+                    f"无法创建DuckDB数据路径：\n{duckdb_path}\n\n错误信息：{exc}"
+                )
+                return
+
+            # 保存无风险收益率
+            self.settings.setValue('risk_free_rate', self.risk_free_rate_edit.text().strip())
+
             # 保存延迟显示日志状态
             delay_log_enabled = self.delay_log_checkbox.isChecked()
             self.settings.setValue('delay_log_display', delay_log_enabled)
 
             # 保存最大日志显示行数
-            max_log_lines_text = self.max_log_lines_edit.text().strip()
-            try:
-                max_log_lines = int(max_log_lines_text)
-                if max_log_lines < 100 or max_log_lines > 100000:
-                    QMessageBox.warning(self, "警告", "最大日志显示行数应在100到100000之间")
-                    return
-                self.settings.setValue('max_log_lines', max_log_lines)
-            except ValueError:
-                QMessageBox.warning(self, "警告", "最大日志显示行数必须是有效的整数")
-                return
+            self.settings.setValue('max_log_lines', numbers['max_log_lines'])
 
             # 保存界面字号倍率（0表示自动）
             ui_font_scale = float(self.font_scale_spin.value())
@@ -1652,16 +1687,7 @@ class SettingsDialog(QDialog):
             self.settings.setValue('volume_limit_enabled', volume_limit_enabled)
 
             # 保存参与率（将百分比转换为小数）
-            participation_rate_text = self.participation_rate_edit.text().strip()
-            try:
-                participation_rate = float(participation_rate_text) / 100.0  # 转换为小数
-                if participation_rate < 0.001 or participation_rate > 1.0:
-                    QMessageBox.warning(self, "警告", "市场参与率应在0.1%到100%之间")
-                    return
-                self.settings.setValue('participation_rate', participation_rate)
-            except ValueError:
-                QMessageBox.warning(self, "警告", "市场参与率必须是有效的数字")
-                return
+            self.settings.setValue('participation_rate', numbers['participation_percent'] / 100.0)
 
             # 保存允许部分成交状态
             allow_partial_enabled = self.allow_partial_checkbox.isChecked()
@@ -1689,29 +1715,6 @@ class SettingsDialog(QDialog):
             account_type = self.account_type_selector.currentText()
             self.settings.setValue('account_type', account_type)
             
-            # DuckDB 数据目录（开源版唯一的回测数据源）
-            duckdb_path = self.duckdb_path_edit.text().strip()
-            if not duckdb_path:
-                QMessageBox.warning(self, "警告", "请先设置DuckDB数据路径。")
-                return
-            if duckdb_path:
-                try:
-                    duckdb_path, created_duckdb_dir = self._normalize_and_create_duckdb_path(duckdb_path)
-                    self.duckdb_path_edit.setText(duckdb_path)
-                    if created_duckdb_dir:
-                        QMessageBox.information(
-                            self,
-                            "已创建DuckDB数据目录",
-                            f"您输入的DuckDB数据路径不存在，软件已自动创建：\n{duckdb_path}"
-                        )
-                except Exception as exc:
-                    QMessageBox.critical(
-                        self,
-                        "创建DuckDB数据目录失败",
-                        f"无法创建DuckDB数据路径：\n{duckdb_path}\n\n错误信息：{exc}"
-                    )
-                    return
-
             self.settings.setValue('duckdb_data_path', duckdb_path)
             self._initial_duckdb_path = duckdb_path
 
@@ -1736,15 +1739,7 @@ class SettingsDialog(QDialog):
                 'performance_framework_raw_duckdb_load',
                 self.perf_framework_raw_load_checkbox.isChecked(),
             )
-            try:
-                history_preload_days = int(self.perf_history_preload_edit.text().strip() or "300")
-                if history_preload_days < 0 or history_preload_days > 2000:
-                    QMessageBox.warning(self, "警告", "历史预热天数应在0到2000之间")
-                    return
-                self.settings.setValue('performance_framework_history_preload_days', history_preload_days)
-            except ValueError:
-                QMessageBox.warning(self, "警告", "历史预热天数必须是有效整数")
-                return
+            self.settings.setValue('performance_framework_history_preload_days', numbers['history_preload_days'])
             self.settings.setValue(
                 'performance_khhistory_cache_mode',
                 self.perf_khhistory_cache_mode_combo.currentData(),
@@ -1770,59 +1765,15 @@ class SettingsDialog(QDialog):
                 self.perf_parquet_root_edit.text().strip(),
             )
 
-            parquet_batch_text = self.perf_parquet_batch_edit.text().strip() or "auto"
-            if parquet_batch_text.lower() != "auto":
-                try:
-                    parquet_batch = int(parquet_batch_text)
-                    if parquet_batch < 1 or parquet_batch > 100000:
-                        QMessageBox.warning(self, "警告", "Parquet批大小应为 auto 或 1 到 100000 之间的整数")
-                        return
-                    parquet_batch_text = str(parquet_batch)
-                except ValueError:
-                    QMessageBox.warning(self, "警告", "Parquet批大小应为 auto 或有效整数")
-                    return
-            self.settings.setValue('performance_parquet_cache_pack_batch_size', parquet_batch_text)
-
-            parquet_workers_text = self.perf_parquet_workers_edit.text().strip() or "auto"
-            if parquet_workers_text.lower() != "auto":
-                try:
-                    parquet_workers = int(parquet_workers_text)
-                    if parquet_workers < 1 or parquet_workers > 64:
-                        QMessageBox.warning(self, "警告", "Parquet线程数应为 auto 或 1 到 64 之间的整数")
-                        return
-                    parquet_workers_text = str(parquet_workers)
-                except ValueError:
-                    QMessageBox.warning(self, "警告", "Parquet线程数应为 auto 或有效整数")
-                    return
-            self.settings.setValue('performance_parquet_cache_pack_workers', parquet_workers_text)
+            self.settings.setValue('performance_parquet_cache_pack_batch_size', numbers['parquet_batch'])
+            self.settings.setValue('performance_parquet_cache_pack_workers', numbers['parquet_workers'])
             self.settings.setValue(
                 'performance_parquet_cache_pack_compression',
                 self.perf_parquet_compression_combo.currentData(),
             )
 
-            batch_size_text = self.perf_batch_size_edit.text().strip() or "auto"
-            if batch_size_text.lower() != "auto":
-                try:
-                    batch_size = int(batch_size_text)
-                    if batch_size < 1 or batch_size > 100000:
-                        QMessageBox.warning(self, "警告", "DuckDB批大小应为 auto 或 1 到 100000 之间的整数")
-                        return
-                    batch_size_text = str(batch_size)
-                except ValueError:
-                    QMessageBox.warning(self, "警告", "DuckDB批大小应为 auto 或有效整数")
-                    return
-            self.settings.setValue('performance_duckdb_load_batch_size', batch_size_text)
-
-            workers_text = self.perf_workers_edit.text().strip() or "1"
-            try:
-                workers = int(workers_text)
-                if workers < 1 or workers > 64:
-                    QMessageBox.warning(self, "警告", "并行读取线程数应在1到64之间")
-                    return
-                self.settings.setValue('performance_duckdb_parallel_read_workers', workers)
-            except ValueError:
-                QMessageBox.warning(self, "警告", "并行读取线程数必须是有效整数")
-                return
+            self.settings.setValue('performance_duckdb_load_batch_size', numbers['duckdb_batch'])
+            self.settings.setValue('performance_duckdb_parallel_read_workers', numbers['read_workers'])
 
             # 自定义标记: 删预热天数后, 这条从原 try 块里拎出来单独执行(否则会被一起删掉)
             self.settings.setValue(

@@ -516,9 +516,10 @@ def completed_units(manifest):
 
 def last_closed_day(now=None):
     """最近一个已收盘日：16:00 前不含当天。"""
-    from datetime import datetime, timedelta
+    from datetime import timedelta
+    from khTz import cn_now
 
-    now = now or datetime.now()
+    now = now or cn_now()
     day = now.replace(hour=0, minute=0, second=0, microsecond=0)
     return day - timedelta(days=1) if now.hour < 16 else day
 

@@ -186,3 +186,21 @@ def test_empty_client_dir_asks_to_start_client():
     assert exc.value.code == "TDX_CLIENT_NOT_FOUND"
     text = tdx_common.friendly_error(exc.value.code, str(exc.value))
     assert "请先启动并登录通达信客户端" in text and "目录无效" not in text
+
+
+def test_busy_client_is_connected_again(monkeypatch):
+    """客户端正忙时新连接会报 timeout：隔一会儿再连；别的错误不重试，一直连不上才说明客户端没应答。"""
+    monkeypatch.setattr(tdx_worker.time, "sleep", lambda _seconds: None)
+    busy = RuntimeError("timeout or deferred")
+    tq = Mock()
+    tq.initialize.side_effect = [busy, busy, None]
+    tdx_worker._connect(tq)
+    assert tq.initialize.call_count == 3
+    tq.initialize.side_effect = busy
+    with pytest.raises(TdxError, match="TDX_CLIENT_BUSY"):
+        tdx_worker._connect(tq)
+    tq.initialize.reset_mock(side_effect=True)
+    tq.initialize.side_effect = RuntimeError("初始化应答 JSON 格式错误")
+    with pytest.raises(RuntimeError, match="JSON"):
+        tdx_worker._connect(tq)
+    assert tq.initialize.call_count == 1

@@ -36,6 +36,7 @@ def _make_harness(qt_app):
     harness._slippage_value_cache = {"tick": "2", "ratio": "0.1"}
     harness._active_slippage_type = None
     harness.log_message = lambda *_args, **_kwargs: None
+    harness._reset_controls_missing_from_config = lambda: None
     harness.slippage_type.addItems(
         [_SLIPPAGE_TYPE_TO_LABEL["tick"], _SLIPPAGE_TYPE_TO_LABEL["ratio"]]
     )

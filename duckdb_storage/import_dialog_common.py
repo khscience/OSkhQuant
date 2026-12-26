@@ -23,6 +23,7 @@ from PyQt5.QtWidgets import (QAbstractScrollArea, QApplication, QHeaderView, QCh
                              QLineEdit, QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSizePolicy,
                              QStackedWidget, QTextEdit, QVBoxLayout, QWidget, QTabBar, QComboBox,
                              QAbstractSpinBox, QAbstractItemView)
+from khTz import cn_now  # 按北京时间判断今天和收盘（2026-12-25）
 
 # ------------------------------------------------------------------ 尺寸
 # 左右两栏排布（arrange_two_columns）后的尺寸档。软件不用 Qt 高 DPI 缩放，尺寸是物理像素：
@@ -331,7 +332,7 @@ DEFAULT_SPANS = {'1d': ('years', 10), '1m': ('months', 1), '5m': ('years', 1), '
 
 def last_closed_qdate(now=None):
     """最近已收盘日：16:00 前为前一天，之后为当天（与命令行一致；非交易日由数据源返回为空）。"""
-    now = now or datetime.now()
+    now = now or cn_now()
     today = QDate(now.year, now.month, now.day)
     return today if now.hour >= CLOSE_HOUR else today.addDays(-1)
 
@@ -408,6 +409,10 @@ BASE_STYLE = """
     QComboBox QAbstractItemView { background-color: #3c3c3c; color: #e8e8e8; }
     QTableWidget { background-color: #2b2b2b; color: #e8e8e8; gridline-color: #444444; }
     QHeaderView::section { background-color: #3c3c3c; color: #e8e8e8; border: 1px solid #555555; padding: 4px; }
+    QTableCornerButton::section {
+        background-color: #3c3c3c;
+        border: none;
+    }
     QTabWidget::pane { border: 1px solid #555555; }
     QTabBar::tab { background-color: #3c3c3c; color: #e8e8e8; padding: 6px 14px; }
     QTabBar::tab:selected { background-color: #0078d4; color: #ffffff; }
@@ -430,15 +435,31 @@ HINT_STYLE = 'color: #999999;'
 _ARROW_ICON_PATHS = {}
 
 
-def arrow_icon_url(direction='down', color='#d0d0d0'):
+def _arrow_scale(scale=None):
+    """箭头图标的放大倍率：跟随界面字号倍率（高分屏上字号放大了，箭头也要跟着放大）。"""
+    if scale:
+        return max(0.75, float(scale))
+    try:
+        from khUiScale import get_ui_font_scale
+        return max(0.75, float(get_ui_font_scale() or 1.0))
+    except Exception:
+        return 1.0
+
+
+def arrow_icon_url(direction='down', color='#d0d0d0', scale=None, base=(10, 7)):
     """下拉框/数字框用的小三角图标（PNG，按需生成到临时目录）。
 
     2026-12-09：Qt 样式表不支持用 border 画三角（网页写法），之前下拉箭头显示成一条白杠，
     数字框的上下按钮是一块没箭头的灰条。
+    2026-12-20（箭头显示成小白点）：Windows 高分屏上样式表里给箭头写 width/height 会被
+    缩成三四个像素的小点。图标改为按界面倍率直接生成合适像素大小，样式表里不再写 width/height。
     """
-    key = (direction, color)
-    path = _ARROW_ICON_PATHS.get(key)
     import os
+    s = _arrow_scale(scale)
+    w = max(6, int(round(base[0] * s)))
+    h = max(4, int(round(base[1] * s)))
+    key = (direction, color, w, h)
+    path = _ARROW_ICON_PATHS.get(key)
     if path and os.path.isfile(path):
         return path.replace(os.sep, '/')
     try:
@@ -446,18 +467,19 @@ def arrow_icon_url(direction='down', color='#d0d0d0'):
         from PyQt5.QtCore import QPointF, Qt
         from PyQt5.QtGui import QColor, QPainter, QPixmap, QPolygonF
         tag = color.lstrip('#').lower()
-        path = os.path.join(tempfile.gettempdir(), f'khquant_arrow_{direction}_{tag}.png')
+        path = os.path.join(tempfile.gettempdir(), f'khquant_arrow_{direction}_{tag}_{w}x{h}.png')
         if not os.path.isfile(path):
-            pm = QPixmap(16, 12)
+            pm = QPixmap(w, h)
             pm.fill(Qt.transparent)
             painter = QPainter(pm)
             painter.setRenderHint(QPainter.Antialiasing, True)
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(color))
+            mx, my = w * 0.08, h * 0.12
             if direction == 'up':
-                pts = [QPointF(3.0, 8.5), QPointF(13.0, 8.5), QPointF(8.0, 2.5)]
+                pts = [QPointF(mx, h - my), QPointF(w - mx, h - my), QPointF(w / 2.0, my)]
             else:
-                pts = [QPointF(3.0, 3.5), QPointF(13.0, 3.5), QPointF(8.0, 9.5)]
+                pts = [QPointF(mx, my), QPointF(w - mx, my), QPointF(w / 2.0, h - my)]
             painter.drawPolygon(QPolygonF(pts))
             painter.end()
             pm.save(path, 'PNG')
@@ -470,25 +492,69 @@ def arrow_icon_url(direction='down', color='#d0d0d0'):
 def arrow_stylesheet():
     """下拉框、日期框、数字框的箭头样式（深色主题）。"""
     down, up = arrow_icon_url('down'), arrow_icon_url('up')
+    sdown, sup = arrow_icon_url('down', base=(8, 5)), arrow_icon_url('up', base=(8, 5))
     if not down or not up:
         return ''
+    k = max(1.0, _arrow_scale())
+    dd_w, sp_w = int(10 * k) + 6, int(8 * k) + 8
     return f"""
     QComboBox::drop-down, QDateEdit::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right;
-        width: 20px; border: none; border-left: 1px solid #555555; }}
-    QComboBox::down-arrow, QDateEdit::down-arrow {{ image: url({down}); width: 10px; height: 8px; border: none; }}
+        width: {dd_w}px; border: none; border-left: 1px solid #555555; }}
+    QComboBox::down-arrow, QDateEdit::down-arrow {{ image: url({down}); border: none; }}
     QSpinBox::up-button, QDoubleSpinBox::up-button {{ subcontrol-origin: border; subcontrol-position: top right;
-        width: 18px; border: none; border-left: 1px solid #555555; background-color: #4a4a4a; }}
+        width: {sp_w}px; border: none; border-left: 1px solid #555555; background-color: #4a4a4a; }}
     QSpinBox::down-button, QDoubleSpinBox::down-button {{ subcontrol-origin: border; subcontrol-position: bottom right;
-        width: 18px; border: none; border-left: 1px solid #555555; background-color: #4a4a4a; }}
+        width: {sp_w}px; border: none; border-left: 1px solid #555555; background-color: #4a4a4a; }}
     QSpinBox::up-button:hover, QSpinBox::down-button:hover,
     QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{ background-color: #5a5a5a; }}
-    QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ image: url({up}); width: 9px; height: 7px; }}
-    QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ image: url({down}); width: 9px; height: 7px; }}
+    QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ image: url({sup}); }}
+    QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ image: url({sdown}); }}
 """
 
 
+def _checkmark_png_url(color_hex: str) -> str:
+    """复选框选中对勾图标（2026-12-09：之前选中只是实心蓝块，看不出是勾选）。"""
+    import os
+    key = f"check:{color_hex}"
+    cached = _ARROW_ICON_PATHS.get(key)
+    if cached and os.path.isfile(cached):
+        return cached.replace("\\", "/")
+    try:
+        import tempfile
+        from PyQt5.QtCore import QPointF, Qt
+        from PyQt5.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
+
+        tag = color_hex.lstrip("#").lower()
+        out_path = os.path.join(tempfile.gettempdir(), f"khquant_check_{tag}.png")
+        if not os.path.isfile(out_path):
+            pm = QPixmap(32, 32)
+            pm.fill(Qt.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            pen = QPen(QColor(color_hex), 4.2)
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
+            p.setPen(pen)
+            path = QPainterPath(QPointF(7.5, 16.5))
+            path.lineTo(QPointF(13.5, 22.5))
+            path.lineTo(QPointF(24.5, 10.0))
+            p.drawPath(path)
+            p.end()
+            pm.save(out_path, "PNG")
+        _ARROW_ICON_PATHS[key] = out_path
+        return out_path.replace("\\", "/")
+    except Exception:
+        return ""
+
+
+def _checkmark_rule():
+    """选中的复选框画白色对勾（原先只是实心蓝块，和未选不好区分）；Qt 样式表不认内嵌的 svg，要用图片文件。"""
+    url = _checkmark_png_url("#ffffff")
+    return f"\n    QCheckBox::indicator:checked, QTableWidget::indicator:checked {{ image: url({url}); }}\n" if url else ""
+
+
 def preferred_base_style():
-    style = BASE_STYLE + arrow_stylesheet()
+    style = BASE_STYLE + arrow_stylesheet() + _checkmark_rule()
     try:
         from khUiScale import get_preferred_ui_font_family
         family = get_preferred_ui_font_family()
@@ -554,6 +620,70 @@ def apply_dialog_scale(dialog, base_style, scale=None):
         except Exception:
             continue
     return scale
+
+
+def _normalize_single_code(token):
+    """把 600000、sh.600000、600000.SH 统一成 600000.SH；不是证券代码返回 None。"""
+    import re
+    from duckdb_storage.viewer import _normalize_market_security_code
+    text = str(token or "").strip().upper()
+    if re.fullmatch(r"92\d{4}", text):
+        return f"{text}.BJ"
+    code = _normalize_market_security_code(text)
+    return code if re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", code) else None
+
+
+def read_stock_code_file(path):
+    """读取股票列表 CSV/TXT 文件（UTF-8-SIG / GB18030），优先匹配“代码/code”列并保序去重。
+
+    Excel 存 CSV 时会把 000001 写成 1，“代码”列里不足 6 位的数字补回前导 0；
+    本来就以 0 开头的没丢过 0（如港股 00700），不补。
+    """
+    import csv
+    from pathlib import Path
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return []
+    try:
+        content = p.read_bytes()
+    except OSError:
+        return []
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = content.decode("gb18030", errors="replace")
+    rows = list(csv.reader(text.splitlines()))
+    if not rows:
+        return []
+    header = rows[0]
+    code_index = next((i for i, c in enumerate(header) if "代码" in c or "code" in c.lower()), None)
+    named = code_index is not None
+    if named:
+        rows = rows[1:]
+    else:
+        code_index = 0
+
+    codes = []
+    seen = set()
+    for row in rows:
+        if not row:
+            continue
+        candidates = []
+        if len(row) > code_index and row[code_index].strip():
+            code = row[code_index].strip()
+            candidates.append(code.zfill(6) if named and code.isdigit() and code[0] != "0" else code)
+        for cell in row[:2]:
+            c = str(cell or "").strip()
+            if c and c not in candidates:
+                candidates.append(c)
+        for cand in candidates:
+            norm = _normalize_single_code(cand)
+            if norm is not None:
+                if norm not in seen:
+                    seen.add(norm)
+                    codes.append(norm)
+                break
+    return codes
 
 
 def set_dark_titlebar(widget):

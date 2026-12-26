@@ -19,6 +19,7 @@ if is_subprocess():
 
 import csv
 import time
+import contextlib
 import threading
 import weakref
 import tempfile
@@ -4330,6 +4331,19 @@ def _khist_try_framework_memory(
     return result, misses
 
 
+_KHIST_QUIET = threading.local()
+
+
+@contextlib.contextmanager
+def kh_history_quiet():
+    """画图时查历史用：区间长、上市晚都会取不满根数，不该在日志里提示“策略将按数据不足处理”。"""
+    _KHIST_QUIET.on = True
+    try:
+        yield
+    finally:
+        _KHIST_QUIET.on = False
+
+
 def _warn_kh_history_missing_once(
     stock_code: str,
     period: str,
@@ -4340,6 +4354,8 @@ def _warn_kh_history_missing_once(
     available_rows: int = 0,
 ):
     """对 khHistory 缺数据场景做一次性 WARNING，避免大股票池重复刷屏。"""
+    if getattr(_KHIST_QUIET, 'on', False):
+        return
     global _KHIST_MISSING_TOTAL
     fields_key = tuple(fields or [])
     key = (stock_code, period, fields_key, dividend_type, reason)

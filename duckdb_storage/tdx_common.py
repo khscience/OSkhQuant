@@ -189,6 +189,8 @@ FRIENDLY_ERRORS = {
     "TDX_SDK_INCOMPATIBLE": "客户端 SDK 接口与看海量化不兼容（缺少方法或参数改名）：请反馈 SDK 版本号。",
     "TDX_SDK_CHANGED": "客户端 SDK 文件在任务中发生变化（可能刚升级），请重新测试连接后再导入。",
     "TDX_CALL_TIMEOUT": "客户端长时间无响应：请确认tdx已启动并登录、没有弹窗等待处理。本任务已停止发送请求。",
+    "TDX_CLIENT_BUSY": "tdx客户端没有应答：可能正忙着给别的任务取数，或有弹窗等待处理，请过一会儿再试。",
+    "TDX_PROTOCOL_ERROR": "取数进程意外退出：请重新开始，已取到的不会重复取。",
     "TDX_SDK_ERROR": "tdx接口调用失败：请确认客户端已登录。",
     "TDX_UPSTREAM_ERROR": "tdx返回错误：请确认客户端已登录、账户有相应行情权限。",
     "TDX_EMPTY_UNCLASSIFIED": "tdx返回空数据但无法确认原因：请确认客户端已登录后重试。",

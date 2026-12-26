@@ -15,6 +15,8 @@ from PyQt5.QtGui import QPalette, QColor, QIcon
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
+from matplotlib.layout_engine import TightLayoutEngine
+from matplotlib.lines import Line2D
 import matplotlib.dates as mdates
 from matplotlib import ticker
 import pandas as pd
@@ -24,8 +26,9 @@ import numpy as np
 import sys
 import time
 from khQTTools import KhQuTools, determine_pool_type
-from stock_analysis_window import StockAnalysisWindow
-from khUiScale import get_ui_font_scale, force_primary_screen_dpi, disable_dialog_help_button, install_chinese_qt_translations
+from stock_analysis_window import HoverLayer, StockAnalysisWindow, add_bars, format_amount_tick, hover_box, place_hover_box
+from khUiScale import DARK_SCROLLBAR_QSS
+from khUiScale import exact_chart, get_ui_font_scale, force_primary_screen_dpi, disable_dialog_help_button, install_chinese_qt_translations
 from qt_settings_bridge import KhQtSettings
 
 # 设置matplotlib的字体和其他参数
@@ -610,7 +613,7 @@ class BacktestResultWindow(QMainWindow):
     def apply_dark_theme(self):
         """应用深色主题样式"""
         # 使用缩放后的样式表
-        self.setStyleSheet(self.get_scaled_stylesheet())
+        self.setStyleSheet(self.get_scaled_stylesheet() + DARK_SCROLLBAR_QSS)
 
     def apply_ui_scale(self, scale=None):
         """应用界面字号倍率到当前窗口"""
@@ -998,6 +1001,11 @@ class BacktestResultWindow(QMainWindow):
                 color: #e8e8e8;
             }}
         """)
+        # Qt 按控件自身字体算页签宽度，不理会样式表里的加粗；不设的话长标题两端会被截掉
+        tab_font = tab_widget.tabBar().font()
+        tab_font.setBold(True)
+        tab_font.setPixelSize(int(14 * self.font_scale))
+        tab_widget.tabBar().setFont(tab_font)
         
         # 交易记录标签页
         self.trades_table = QTableWidget()
@@ -1074,7 +1082,7 @@ class BacktestResultWindow(QMainWindow):
         # 绩效评估标签页
         performance_widget = QWidget()
         performance_layout = QVBoxLayout()
-        performance_layout.setContentsMargins(10, 10, 10, 10)
+        performance_layout.setContentsMargins(4, 4, 4, 4)
         performance_layout.setSpacing(15)
         
         # 创建多图表布局
@@ -1082,7 +1090,7 @@ class BacktestResultWindow(QMainWindow):
         charts_splitter.setHandleWidth(2)
         
         # 收益分布图
-        returns_dist_group = QGroupBox("收益分布")
+        returns_dist_group = QGroupBox("日收益率分布")
         returns_dist_group.setStyleSheet(f"""
             QGroupBox {{
                 font-size: {int(16 * self.font_scale)}px;
@@ -1090,7 +1098,7 @@ class BacktestResultWindow(QMainWindow):
                 background-color: #2d2d2d;
                 border: 2px solid #404040;
                 border-radius: 8px;
-                padding: {int(12 * self.font_scale)}px;
+                padding: {int(4 * self.font_scale)}px;
             }}
             QGroupBox::title {{
                 font-size: {int(16 * self.font_scale)}px;
@@ -1099,8 +1107,9 @@ class BacktestResultWindow(QMainWindow):
             }}
         """)
         returns_dist_layout = QVBoxLayout()
-        self.returns_dist_figure = Figure(figsize=(5, 4), facecolor='#2d2d2d')
-        self.returns_dist_canvas = FigureCanvas(self.returns_dist_figure)
+        returns_dist_layout.setContentsMargins(4, 4, 4, 4)
+        self.returns_dist_figure = Figure(figsize=(5, 4), facecolor='#2d2d2d', layout=TightLayoutEngine(pad=0.4))  # 随窗口大小重新排版
+        self.returns_dist_canvas = exact_chart(FigureCanvas(self.returns_dist_figure))
         returns_dist_layout.addWidget(self.returns_dist_canvas)
         returns_dist_group.setLayout(returns_dist_layout)
         
@@ -1113,7 +1122,7 @@ class BacktestResultWindow(QMainWindow):
                 background-color: #2d2d2d;
                 border: 2px solid #404040;
                 border-radius: 8px;
-                padding: {int(12 * self.font_scale)}px;
+                padding: {int(4 * self.font_scale)}px;
             }}
             QGroupBox::title {{
                 font-size: {int(16 * self.font_scale)}px;
@@ -1122,8 +1131,9 @@ class BacktestResultWindow(QMainWindow):
             }}
         """)
         monthly_returns_layout = QVBoxLayout()
-        self.monthly_returns_figure = Figure(figsize=(5, 4), facecolor='#2d2d2d')
-        self.monthly_returns_canvas = FigureCanvas(self.monthly_returns_figure)
+        monthly_returns_layout.setContentsMargins(4, 4, 4, 4)
+        self.monthly_returns_figure = Figure(figsize=(5, 4), facecolor='#2d2d2d', layout=TightLayoutEngine(pad=0.4))
+        self.monthly_returns_canvas = exact_chart(FigureCanvas(self.monthly_returns_figure))
         monthly_returns_layout.addWidget(self.monthly_returns_canvas)
         monthly_returns_group.setLayout(monthly_returns_layout)
         
@@ -1187,7 +1197,7 @@ class BacktestResultWindow(QMainWindow):
         
         # 设置最小高度
         top_widget.setMinimumHeight(int(300 * layout_scale))
-        tab_widget.setMinimumHeight(int(180 * layout_scale))
+        tab_widget.setMinimumHeight(int(220 * layout_scale))  # 再矮的话绩效分析两张图放不下横轴文字
         
         main_layout.addWidget(splitter)
         
@@ -1195,7 +1205,7 @@ class BacktestResultWindow(QMainWindow):
         """创建matplotlib图表，包含收益曲线、回撤曲线、盈亏分析图和成交记录图"""
         # 创建带有四个子图的Figure，共享x轴，设置最小尺寸确保显示完整
         fig = Figure(figsize=(12, 10), facecolor='#2d2d2d')  # 调整比例，确保布局合理
-        canvas = FigureCanvas(fig)
+        canvas = exact_chart(FigureCanvas(fig))
         
         # 创建四个子图，高度比例为4:1:1:1
         gs = fig.add_gridspec(7, 1)  # 7行1列的网格
@@ -1221,21 +1231,21 @@ class BacktestResultWindow(QMainWindow):
         
         # 设置回撤曲线子图
         self.ax_drawdown.set_facecolor('#2d2d2d')
-        self.ax_drawdown.set_ylabel("回撤率 (%)", color='#a0a0a0', fontsize=label_fontsize)
+        self.ax_drawdown.set_ylabel("回撤%", color='#a0a0a0', fontsize=label_fontsize)
         # 隐藏回撤子图的x轴标签，设置y轴刻度字体大小
         self.ax_drawdown.tick_params(axis='x', labelbottom=False)
         self.ax_drawdown.tick_params(axis='y', labelsize=tick_fontsize, colors='#a0a0a0')
         
         # 设置盈亏分析图子图
         self.ax_pnl.set_facecolor('#2d2d2d')
-        self.ax_pnl.set_ylabel("日盈亏", color='#a0a0a0', fontsize=label_fontsize)
+        self.ax_pnl.set_ylabel("盈亏", color='#a0a0a0', fontsize=label_fontsize)
         # 隐藏盈亏分析图子图的x轴标签，设置y轴刻度字体大小
         self.ax_pnl.tick_params(axis='x', labelbottom=False)
         self.ax_pnl.tick_params(axis='y', labelsize=tick_fontsize, colors='#a0a0a0')
         
         # 设置成交记录图子图
         self.ax_trades.set_facecolor('#2d2d2d')
-        self.ax_trades.set_ylabel("买入/卖出量", color='#a0a0a0', fontsize=label_fontsize)
+        self.ax_trades.set_ylabel("买卖", color='#a0a0a0', fontsize=label_fontsize)
         #self.ax_trades.set_xlabel("时间", color='#a0a0a0', fontsize=label_fontsize)
         # 设置成交记录图的刻度字体大小
         self.ax_trades.tick_params(axis='both', labelsize=tick_fontsize, colors='#a0a0a0')
@@ -1254,30 +1264,10 @@ class BacktestResultWindow(QMainWindow):
         # 调整图表边距，为字体留出适当空间避免遮挡（按画布像素尺寸动态计算）
         self._apply_chart_margins(fig)
 
-        # 初始化图表元素为None，避免悬停事件中的错误
-        self.v_line_ax = None
-        self.v_line_drawdown = None
-        self.v_line_pnl = None
-        self.v_line_trades = None
-        self.strategy_point = None
-        self.benchmark_point = None
-        self.drawdown_point = None
-        self.pnl_point = None
-        self.hover_annotation = None
+        self._hover = HoverLayer(canvas)
         
         return canvas
     
-    @staticmethod
-    def _format_amount_tick(value, pos=None):
-        """金额类Y轴刻度缩写：超过万/亿用中文单位，避免"-12000"这类长数字
-        把轴标题挤出画布左边界。"""
-        av = abs(value)
-        if av >= 1e8:
-            return f"{value / 1e8:g}亿"
-        if av >= 1e4:
-            return f"{value / 1e4:g}万"
-        return f"{value:g}"
-
     def _apply_chart_margins(self, fig=None):
         """按画布实际像素尺寸动态计算边距，保证标题、Y轴刻度和底部日期标签完整显示。
 
@@ -2240,9 +2230,9 @@ class BacktestResultWindow(QMainWindow):
             self.ax.set_title("策略收益与基准对比", color='#e8e8e8', pad=int(10 * self.font_scale),
                              fontsize=title_fontsize, fontweight='bold')
             self.ax.set_ylabel("净值", color='#a0a0a0', fontsize=label_fontsize)
-            self.ax_drawdown.set_ylabel("回撤率 (%)", color='#a0a0a0', fontsize=label_fontsize)
-            self.ax_pnl.set_ylabel("日盈亏", color='#a0a0a0', fontsize=label_fontsize)
-            self.ax_trades.set_ylabel("买入/卖出量", color='#a0a0a0', fontsize=label_fontsize)
+            self.ax_drawdown.set_ylabel("回撤%", color='#a0a0a0', fontsize=label_fontsize)
+            self.ax_pnl.set_ylabel("盈亏", color='#a0a0a0', fontsize=label_fontsize)
+            self.ax_trades.set_ylabel("买卖", color='#a0a0a0', fontsize=label_fontsize)
             #self.ax_trades.set_xlabel("时间", color='#a0a0a0', fontsize=label_fontsize)
             
             # 设置刻度字体大小
@@ -2260,10 +2250,10 @@ class BacktestResultWindow(QMainWindow):
 
             # 三个小子图高度有限，限制Y轴刻度数量，避免刻度文字拥挤、与相邻子图重叠
             for ax in [self.ax_drawdown, self.ax_pnl, self.ax_trades]:
-                ax.yaxis.set_major_locator(ticker.MaxNLocator(nbins=4))
+                ax.yaxis.set_major_locator(ticker.MaxNLocator(nbins=2))
 
             # 盈亏/成交量子图的刻度用"万/亿"缩写，避免长数字把轴标题挤出画布
-            amount_formatter = ticker.FuncFormatter(self._format_amount_tick)
+            amount_formatter = ticker.FuncFormatter(format_amount_tick)
             self.ax_pnl.yaxis.set_major_formatter(amount_formatter)
             self.ax_trades.yaxis.set_major_formatter(amount_formatter)
 
@@ -2283,8 +2273,8 @@ class BacktestResultWindow(QMainWindow):
             if len(benchmark_df) > 0:
                 benchmark_df['date'] = pd.to_datetime(benchmark_df['date'])
             
-            # 计算策略净值序列
-            initial_value = daily_stats_df['total_asset'].iloc[0]
+            # 净值从初始资金算起，和总收益率、基准同一起点；用首日资产的话会漏掉第一天的盈亏
+            initial_value = getattr(self, '_drawdown_init_capital', None) or daily_stats_df['total_asset'].iloc[0]
             if initial_value == 0:
                 self.ax.text(0.5, 0.5, '初始资产为0，无法计算收益率', 
                            horizontalalignment='center', verticalalignment='center',
@@ -2297,9 +2287,7 @@ class BacktestResultWindow(QMainWindow):
             # 获取日期序列
             dates = daily_stats_df['date']
             
-            # 保存日期和策略值以便鼠标悬停时使用
-            self.dates = dates
-            self.strategy_values = strategy_values
+            benchmark_values = None
             
             # 设置图表颜色和样式
             strategy_color = '#007acc'  # 策略曲线使用蓝色
@@ -2311,7 +2299,7 @@ class BacktestResultWindow(QMainWindow):
             sell_color = '#007acc'  # 卖出柱状图使用蓝色
             
             # 绘制上方子图的策略曲线
-            strategy_line = self.ax.plot(dates, strategy_values, label='策略收益', color=strategy_color, linewidth=2.5)[0]
+            self.ax.plot(dates, strategy_values, label='策略收益', color=strategy_color, linewidth=2.5)
             
             # 处理基准数据
             if len(benchmark_df) > 0 and 'close' in benchmark_df.columns:
@@ -2328,7 +2316,7 @@ class BacktestResultWindow(QMainWindow):
                     print(f"使用本地回测结果中的基准初始值 {benchmark_initial} 计算基准净值")
                     
                     # 用基准初始值计算基准净值序列
-                    benchmark_values = benchmark_df['close'] / benchmark_initial
+                    benchmark_nav = benchmark_df['close'] / benchmark_initial
                     
                     # 处理基准数据长度不匹配的问题
                     # 找出基准数据和策略数据共同的日期范围
@@ -2341,7 +2329,7 @@ class BacktestResultWindow(QMainWindow):
                         # 找出基准数据中对应的索引
                         benchmark_indices = benchmark_df['date'].isin(common_strategy_dates)
                         benchmark_common_dates = benchmark_df['date'][benchmark_indices]
-                        benchmark_common_values = benchmark_values[benchmark_indices]
+                        benchmark_common_values = benchmark_nav[benchmark_indices]
                         
                         # 确保日期顺序一致
                         benchmark_data = pd.DataFrame({
@@ -2350,18 +2338,15 @@ class BacktestResultWindow(QMainWindow):
                         }).sort_values('date')
                         
                         # 绘制基准曲线
-                        benchmark_line = self.ax.plot(
+                        self.ax.plot(
                             benchmark_data['date'], 
                             benchmark_data['value'], 
                             label='基准收益', 
                             color=benchmark_color, 
                             linewidth=2.5
-                        )[0]
+                        )
                         
-                        # 存储曲线数据用于后续查找最近点
-                        self.benchmark_line = benchmark_line
-                        self.benchmark_values = benchmark_data['value'].values
-                        self.benchmark_dates = benchmark_data['date'].values
+                        benchmark_values = benchmark_data.drop_duplicates('date').set_index('date')['value']
                     else:
                         # 如果没有共同日期但有基准数据，尝试重新对齐日期
                         print("基准数据与策略数据没有共同的日期，尝试重新对齐")
@@ -2372,7 +2357,7 @@ class BacktestResultWindow(QMainWindow):
             
             # 添加图例
             main_legend_fontsize = int(10 * self.font_scale)  # 适中的主图图例字体
-            self.ax.legend(loc='upper left', facecolor='#333333', edgecolor='#404040', framealpha=0.9, fancybox=True, shadow=True, fontsize=main_legend_fontsize)
+            self.ax.legend(loc='best', facecolor='#333333', edgecolor='#404040', framealpha=0.9, fancybox=True, shadow=True, fontsize=main_legend_fontsize)
             # 
             self.ax.text(0.5, 0.5, 'khQuant', 
                         horizontalalignment='center', verticalalignment='center',
@@ -2388,9 +2373,6 @@ class BacktestResultWindow(QMainWindow):
                 getattr(self, '_drawdown_init_capital', None),
             )
 
-            # 保存回撤数据以便鼠标悬停时使用
-            self.drawdown_values = drawdown.values
-            
             # 绘制回撤曲线
             self.ax_drawdown.fill_between(dates, drawdown, 0, alpha=0.3, color=drawdown_color)
             self.ax_drawdown.plot(dates, drawdown, color=drawdown_color, linewidth=1.5, label='回撤')
@@ -2432,43 +2414,25 @@ class BacktestResultWindow(QMainWindow):
                                     ha=ha,
                                     va='bottom',
                                     zorder=6,
-                                    # 近似直线的箭头：大弧度在长距离下会向下弯出子图边界
-                                    arrowprops=dict(arrowstyle='->', color='#a0a0a0', connectionstyle='arc3,rad=0.05'))
-            
-            # 添加回撤图例
-            legend_fontsize = int(10 * self.font_scale)  # 适中的图例字体
-            self.ax_drawdown.legend(loc='upper right', facecolor='#333333', edgecolor='#404040', framealpha=0.9, fancybox=True, shadow=True, fontsize=legend_fontsize)
+                                    # 用直线：弧线在长距离下会向下弯出子图边界
+                                    arrowprops=dict(arrowstyle='->', color='#a0a0a0', connectionstyle='arc3,rad=0'))
             
             # =================== 绘制盈亏分析图 ===================
             # 计算每日盈亏金额
-            daily_stats_df['pnl'] = daily_stats_df['total_asset'].diff()
-            daily_stats_df.loc[daily_stats_df.index[0], 'pnl'] = 0  # 第一天的盈亏设为0
+            daily_stats_df['pnl'] = daily_stats_df['total_asset'].diff().fillna(daily_stats_df['total_asset'].iloc[0] - initial_value)
             
-            # 保存盈亏数据以便鼠标悬停时使用
-            self.pnl_values = daily_stats_df['pnl'].values
-            
-            # 分别绘制盈利和亏损的柱状图
-            pnl_positive = daily_stats_df[daily_stats_df['pnl'] > 0].copy()
-            pnl_negative = daily_stats_df[daily_stats_df['pnl'] < 0].copy()
-            
-            # 绘制盈利柱状图（红色）
-            if not pnl_positive.empty:
-                self.ax_pnl.bar(pnl_positive['date'], pnl_positive['pnl'], 
-                              color=profit_color, alpha=0.7, label='盈利',
-                              width=0.8)  # 调整宽度使柱状图更加美观
-            
-            # 绘制亏损柱状图（绿色）
-            if not pnl_negative.empty:
-                self.ax_pnl.bar(pnl_negative['date'], pnl_negative['pnl'], 
-                              color=loss_color, alpha=0.7, label='亏损',
-                              width=0.8)  # 调整宽度使柱状图更加美观
-            
+            # 分别绘制盈利（红）和亏损（绿）的柱状图
+            for mask, color, label in ((daily_stats_df['pnl'] > 0, profit_color, '盈利'), (daily_stats_df['pnl'] < 0, loss_color, '亏损')):
+                if mask.any():
+                    add_bars(self.ax_pnl, mdates.date2num(dates[mask]), daily_stats_df['pnl'][mask], color=color, alpha=0.7, label=label)
+
             # 添加盈亏分析图图例
             pnl_legend_fontsize = int(10 * self.font_scale)  # 适中的盈亏分析图图例字体
-            self.ax_pnl.legend(loc='upper right', facecolor='#333333', edgecolor='#404040', framealpha=0.9, fancybox=True, shadow=True, fontsize=pnl_legend_fontsize)
+            self.ax_pnl.legend(loc='upper right', facecolor='#333333', edgecolor='#404040', framealpha=0.9, fancybox=True, shadow=True, fontsize=pnl_legend_fontsize, ncol=2)
             
             # =================== 绘制成交记录图 ===================
             trades_df = getattr(self, '_chart_trades_df', pd.DataFrame()).copy()
+            daily_volume = {'买入': pd.Series(dtype=float), '卖出': pd.Series(dtype=float)}  # 每天的买入、卖出量
 
             if len(trades_df) > 0:
                 try:
@@ -2513,36 +2477,15 @@ class BacktestResultWindow(QMainWindow):
                     
                     daily_trades['direction'] = daily_trades['direction'].apply(map_direction)
                     
-                    # 分别获取买入和卖出成交量
-                    buy_trades = daily_trades[daily_trades['direction'] == '买入'].copy()
-                    sell_trades = daily_trades[daily_trades['direction'] == '卖出'].copy()
-                    
-                    # 保存交易数据以便鼠标悬停时使用
-                    # 创建日期索引的交易数据字典
-                    self.daily_buy_volume = {}
-                    self.daily_sell_volume = {}
-                    
-                    for _, row in buy_trades.iterrows():
-                        self.daily_buy_volume[row['date']] = row['volume']
-                    
-                    for _, row in sell_trades.iterrows():
-                        self.daily_sell_volume[row['date']] = row['volume']
-                    
-                    # 绘制买入柱状图（红色，正值）
-                    if not buy_trades.empty:
-                        self.ax_trades.bar(buy_trades['date'], buy_trades['volume'], 
-                                         color=buy_color, alpha=0.7, label='买入',
-                                         width=0.8)  # 调整宽度使柱状图更加美观
-                    
-                    # 绘制卖出柱状图（绿色，负值，即卖出显示在x轴以下）
-                    if not sell_trades.empty:
-                        self.ax_trades.bar(sell_trades['date'], -sell_trades['volume'], 
-                                         color=sell_color, alpha=0.7, label='卖出',
-                                         width=0.8)  # 调整宽度使柱状图更加美观
+                    # 买入在横轴上方（红），卖出在下方（蓝）
+                    for side, color, sign in (('买入', buy_color, 1), ('卖出', sell_color, -1)):
+                        volume = daily_volume[side] = daily_trades[daily_trades['direction'] == side].groupby('date')['volume'].sum()
+                        if len(volume):
+                            add_bars(self.ax_trades, mdates.date2num(volume.index), sign * volume, color=color, alpha=0.7, label=side)
                     
                     # 添加成交记录图图例
                     trades_legend_fontsize = int(10 * self.font_scale)  # 适中的成交记录图图例字体
-                    self.ax_trades.legend(loc='upper right', facecolor='#333333', edgecolor='#404040', framealpha=0.9, fancybox=True, shadow=True, fontsize=trades_legend_fontsize)
+                    self.ax_trades.legend(loc='upper right', facecolor='#333333', edgecolor='#404040', framealpha=0.9, fancybox=True, shadow=True, fontsize=trades_legend_fontsize, ncol=2)
                     
                 except Exception as e:
                     print(f"处理交易记录时出错: {str(e)}")
@@ -2562,6 +2505,23 @@ class BacktestResultWindow(QMainWindow):
             # 调整布局以确保标题和坐标轴完整显示（与create_chart/resize事件保持一致）
             self._apply_chart_margins()
 
+            # 悬停时要用的每日数据，和日期逐行对齐；没有的（如基准缺某天）为空值
+            on_dates = lambda values: values.reindex(dates).to_numpy() if values is not None else np.full(len(dates), np.nan)
+            self._hover_x = mdates.date2num(dates)
+            self._hover_rows = pd.DataFrame({
+                'date': dates.to_numpy(), 'strategy': strategy_values.to_numpy(), 'benchmark': on_dates(benchmark_values),
+                'drawdown': drawdown.to_numpy(), 'pnl': daily_stats_df['pnl'].to_numpy(),
+                'buy': on_dates(daily_volume['买入']), 'sell': on_dates(daily_volume['卖出']),
+            })
+            axes = (self.ax, self.ax_drawdown, self.ax_pnl, self.ax_trades)
+            self._hover_lines = [ax.add_artist(Line2D([0, 0], [0, 1], transform=ax.get_xaxis_transform(),
+                                                      color='#ffffff', linestyle='--', alpha=0.5, zorder=10)) for ax in axes]
+            self._hover_points = {name: ax.add_artist(Line2D([], [], marker='o', markersize=7, linestyle='', color=color, zorder=15))
+                                  for name, ax, color in (('strategy', self.ax, strategy_color), ('benchmark', self.ax, benchmark_color),
+                                                          ('drawdown', self.ax_drawdown, drawdown_color), ('pnl', self.ax_pnl, profit_color))}
+            self._hover_box = hover_box(self.ax, int(10 * self.font_scale))
+            self._hover.reset(*self._hover_lines, *self._hover_points.values(), self._hover_box)
+
             # 重绘图表
             self.chart_view.draw()
             
@@ -2571,255 +2531,33 @@ class BacktestResultWindow(QMainWindow):
             print(traceback.format_exc())
 
     def hover(self, event):
-        """处理鼠标悬停事件，显示垂直参考线和数据点"""
-        try:
-            # 检查鼠标是否在图表区域内
-            if not event.inaxes:
-                # 如果存在垂直线，则隐藏它们（安全地设置可见性）
-                def safe_set_visible(obj, visible=False):
-                    if obj:
-                        try:
-                            obj.set_visible(visible)
-                        except Exception as e:
-                            print(f"警告: 无法设置对象可见性: {str(e)}")
-                
-                safe_set_visible(self.v_line_ax)
-                safe_set_visible(self.v_line_drawdown)
-                safe_set_visible(self.v_line_pnl)
-                safe_set_visible(self.v_line_trades)
-                safe_set_visible(self.strategy_point)
-                safe_set_visible(self.benchmark_point)
-                safe_set_visible(self.drawdown_point)
-                safe_set_visible(self.pnl_point)
-                
-                # 隐藏标注点
-                if hasattr(self, 'hover_annotation') and self.hover_annotation:
-                    try:
-                        self.hover_annotation.remove()
-                    except (ValueError, AttributeError, TypeError) as e:
-                        # 捕获更多可能的异常类型，包括TypeError
-                        print(f"警告: 无法移除悬浮窗，可能已经被移除: {str(e)}")
-                        # 对于无法移除的情况，将属性设为None以便后续重新创建
-                    finally:
-                        # 无论成功与否，都将hover_annotation设为None
-                        self.hover_annotation = None
-                
-                # 重绘图表
-                self.chart_view.draw_idle()
-                return
-            
-            # 获取当前鼠标的x位置（日期）
-            mouse_date = mdates.num2date(event.xdata).replace(tzinfo=None)  # 移除时区信息
-            
-            # 确保 self.dates 和 self.strategy_values 已经被定义
-            if not hasattr(self, 'dates') or not hasattr(self, 'strategy_values'):
-                # 这些变量应该在 update_chart 中设置
-                print("警告: 图表数据尚未初始化")
-                return
-            
-            # 查找最接近的数据点
-            dates_array = []
-            for d in self.dates:
-                if isinstance(d, pd.Timestamp):
-                    dates_array.append(d.to_pydatetime())
-                elif isinstance(d, np.datetime64):
-                    dates_array.append(pd.Timestamp(d).to_pydatetime())
-                else:
-                    dates_array.append(d)
-            
-            # 找到最近的数据点
-            idx = min(range(len(dates_array)), key=lambda i: abs((dates_array[i] - mouse_date).total_seconds()))
-            
-            # 获取对应的日期和数值
-            date = dates_array[idx]
-            strategy_value = self.strategy_values[idx]
-            
-            # 获取回撤值
-            drawdown_value = self.drawdown_values[idx] if hasattr(self, 'drawdown_values') else 0
-            
-            # 获取盈亏值
-            pnl_value = self.pnl_values[idx] if hasattr(self, 'pnl_values') else 0
-            
-            # 获取交易数据
-            buy_volume = 0
-            sell_volume = 0
-            
-            if hasattr(self, 'daily_buy_volume') and hasattr(self, 'daily_sell_volume'):
-                # 将日期转换为pandas Timestamp，以便在字典中查找
-                pd_date = pd.Timestamp(date)
-                
-                # 寻找当天的买入和卖出量
-                if pd_date in self.daily_buy_volume:
-                    buy_volume = self.daily_buy_volume[pd_date]
-                if pd_date in self.daily_sell_volume:
-                    sell_volume = self.daily_sell_volume[pd_date]
-            
-            # 获取基准值
-            benchmark_value = None
-            if hasattr(self, 'benchmark_dates') and hasattr(self, 'benchmark_values'):
-                if len(self.benchmark_dates) > 0 and len(self.benchmark_values) > 0:
-                    # 找到基准数据中对应的点
-                    benchmark_dates_array = []
-                    for d in self.benchmark_dates:
-                        if isinstance(d, pd.Timestamp):
-                            benchmark_dates_array.append(d.to_pydatetime())
-                        elif isinstance(d, np.datetime64):
-                            benchmark_dates_array.append(pd.Timestamp(d).to_pydatetime())
-                        else:
-                            benchmark_dates_array.append(d)
-                    
-                    # 找到基准数据中最接近的点
-                    if len(benchmark_dates_array) > 0:
-                        b_idx = min(range(len(benchmark_dates_array)), 
-                                    key=lambda i: abs((benchmark_dates_array[i] - mouse_date).total_seconds()))
-                        benchmark_value = self.benchmark_values[b_idx]
-            
-            # 在所有子图中绘制垂直线
-            x_date = mdates.date2num(date)
-            
-            # 定义一个安全地更新垂直线的函数
-            def safe_update_vline(vline, ax, x_date):
-                if vline:
-                    try:
-                        vline.set_xdata([x_date, x_date])
-                        vline.set_visible(True)
-                        return vline
-                    except Exception as e:
-                        print(f"警告: 无法更新垂直线: {str(e)}")
-                # 创建新的垂直线
-                try:
-                    return ax.axvline(x=x_date, color='#ffffff', linestyle='--', alpha=0.5, zorder=10)
-                except Exception as e:
-                    print(f"警告: 无法创建新的垂直线: {str(e)}")
-                    return None
-            
-            # 安全地更新所有垂直线
-            self.v_line_ax = safe_update_vline(self.v_line_ax, self.ax, x_date)
-            self.v_line_drawdown = safe_update_vline(self.v_line_drawdown, self.ax_drawdown, x_date)
-            self.v_line_pnl = safe_update_vline(self.v_line_pnl, self.ax_pnl, x_date)
-            self.v_line_trades = safe_update_vline(self.v_line_trades, self.ax_trades, x_date)
-            
-            # 设置标注点 - 注意：scatter 返回的是 PathCollection 对象，需要重新创建而不是更新
-            # 安全地移除和创建点
-            def safe_remove_point(point_attr):
-                if hasattr(self, point_attr) and getattr(self, point_attr):
-                    try:
-                        point = getattr(self, point_attr)
-                        # 检查point是否为Path/PathCollection类型（scatter点）
-                        if hasattr(point, 'remove'):
-                            try:
-                                point.remove()
-                            except ValueError:
-                                # 捕获"x not in list"错误并记录
-                                import traceback
-                                print(f"警告: 无法移除 {point_attr}，可能已经被移除")
-                                if self.debug_mode:
-                                    print(traceback.format_exc())
-                            # 无论成功与否，将点设为None
-                            setattr(self, point_attr, None)
-                        else:
-                            # 如果point对象没有remove方法，直接设置为None
-                            setattr(self, point_attr, None)
-                    except Exception as e:
-                        print(f"警告: 移除 {point_attr} 时发生未知错误: {str(e)}")
-                        setattr(self, point_attr, None)
-            
-            # 安全地移除各个点
-            safe_remove_point('strategy_point')
-            safe_remove_point('benchmark_point')
-            safe_remove_point('drawdown_point')
-            safe_remove_point('pnl_point')
-            
-            # 创建新的点
-            self.strategy_point = self.ax.scatter([x_date], [strategy_value], color='#007acc', s=50, zorder=15)
-            
-            # 基准收益点
-            if benchmark_value is not None:
-                self.benchmark_point = self.ax.scatter([x_date], [benchmark_value], color='#ff9900', s=50, zorder=15)
-            
-            # 创建新的点
-            self.drawdown_point = self.ax_drawdown.scatter([x_date], [drawdown_value], color='#ff4444', s=50, zorder=15)
-            
-            # 盈亏点（如果有值）
-            if pnl_value != 0:
-                pnl_color = '#ff4444' if pnl_value > 0 else '#00cc00'  # 盈利红色，亏损绿色
-                self.pnl_point = self.ax_pnl.scatter([x_date], [pnl_value], color=pnl_color, s=50, zorder=15)
-            
-            # 计算标注文本位置
-            # 为避免标注文本重叠或超出边界，判断鼠标在图表中的相对位置
-            # 获取x轴范围
-            x_min, x_max = self.ax.get_xlim()
-            x_rel_pos = (x_date - x_min) / (x_max - x_min)
-            
-            # 设置标注文本位置
-            x_offset = -120 if x_rel_pos > 0.7 else 15  # 如果在右侧，标注向左偏移
+        """鼠标移到图上时，在最近的一天画竖线、数据点和提示框"""
+        if getattr(self, '_hover_rows', None) is None:
+            return
+        if not event.inaxes:
+            self._hover.show(None)
+            return
+        idx = int(np.abs(self._hover_x - event.xdata).argmin())
+        self._hover.show(idx, lambda: self._place_hover(idx))
 
-            # 根据数据点的纵向位置决定悬浮框显示在点的上方还是下方，避免超出图表边界
-            y_min, y_max = self.ax.get_ylim()
-            y_rel_pos = (strategy_value - y_min) / (y_max - y_min) if y_max > y_min else 0.5
-            if y_rel_pos > 0.5:
-                y_offset, v_align = -15, 'top'     # 点在上半部，悬浮框放点下方
-            else:
-                y_offset, v_align = 15, 'bottom'   # 点在下半部，悬浮框放点上方
-            
-            # 创建或更新标注文本
-            formatted_date = date.strftime("%Y-%m-%d")
-            
-            # 构建统一的悬浮窗文本内容
-            hover_text = f"日期: {formatted_date}\n策略: {strategy_value:.4f}"
-            
-            if benchmark_value is not None:
-                hover_text += f"\n基准: {benchmark_value:.4f}"
-            
-            hover_text += f"\n回撤: {drawdown_value:.2f}%"
-            
-            # 只有当有盈亏时才显示盈亏信息，并根据正负值设置颜色提示
-            if pnl_value != 0:
-                if pnl_value > 0:
-                    hover_text += f"\n盈亏: +{pnl_value:.2f} ↗"  # 正数用上箭头表示
-                else:
-                    hover_text += f"\n盈亏: {pnl_value:.2f} ↘"   # 负数用下箭头表示
-            
-            # 只有当有成交记录时才显示成交信息
-            if buy_volume > 0 or sell_volume > 0:
-                if buy_volume > 0:
-                    hover_text += f"\n买入: {buy_volume}"
-                if sell_volume > 0:
-                    hover_text += f"\n卖出: {sell_volume}"
-            
-            # 如果已存在悬浮窗，则移除
-            if hasattr(self, 'hover_annotation') and self.hover_annotation:
-                try:
-                    self.hover_annotation.remove()
-                except (ValueError, AttributeError, TypeError) as e:
-                    # 捕获更多可能的异常类型，包括TypeError
-                    print(f"警告: 无法移除悬浮窗，可能已经被移除: {str(e)}")
-                    # 对于无法移除的情况，将属性设为None以便后续重新创建
-                finally:
-                    # 无论成功与否，都将hover_annotation设为None
-                    self.hover_annotation = None
-            
-            # 创建新的悬浮窗（放在策略收益图上）
-            hover_fontsize = int(10 * self.font_scale)  # 适中的悬浮框字体
-            self.hover_annotation = self.ax.annotate(
-                hover_text,
-                xy=(x_date, strategy_value),
-                xytext=(x_offset, y_offset),
-                textcoords="offset points",
-                bbox=dict(boxstyle='round,pad=0.5', fc='#333333', ec='#404040', alpha=0.9),
-                fontsize=hover_fontsize,
-                color='#e8e8e8',
-                ha='left' if x_rel_pos <= 0.7 else 'right',
-                va=v_align
-            )
-            
-            # 重绘图表
-            self.chart_view.draw_idle()
-            
-        except Exception as e:
-            print(f"处理鼠标悬停事件时出错: {str(e)}")
-            import traceback
-            print(traceback.format_exc())
+    def _place_hover(self, idx):
+        """把竖线、数据点和提示框摆到第 idx 天。"""
+        row, x = self._hover_rows.iloc[idx], self._hover_x[idx]
+        for line in self._hover_lines:
+            line.set(xdata=[x, x], visible=True)
+        for name, point in self._hover_points.items():
+            value = row[name]
+            point.set(xdata=[x], ydata=[value], visible=bool(pd.notna(value) and (name != 'pnl' or value != 0)))
+        self._hover_points['pnl'].set_color('#ff4444' if row['pnl'] > 0 else '#00cc00')  # 盈利红色，亏损绿色
+
+        lines = [f"日期: {row['date']:%Y-%m-%d}", f"策略: {row['strategy']:.4f}"]
+        if pd.notna(row['benchmark']):
+            lines.append(f"基准: {row['benchmark']:.4f}")
+        lines.append(f"回撤: {row['drawdown']:.2f}%")
+        if row['pnl']:
+            lines.append(f"盈亏: {row['pnl']:+,.2f}")
+        lines += [f"{name}: {int(row[key]):,}" for key, name in (('buy', '买入'), ('sell', '卖出')) if row[key] > 0]
+        place_hover_box(self._hover_box, x, row['strategy'], '\n'.join(lines))
 
     # 交易表最多渲染的行数：超过则只显示前 N 行（完整数据仍在 trades.csv），
     # 避免几十万笔交易逐行 setItem 把主线程冻死。
@@ -2837,9 +2575,10 @@ class BacktestResultWindow(QMainWindow):
                 cap = self.MAX_TRADE_DISPLAY_ROWS
                 display_df = trades_df.iloc[:cap] if total > cap else trades_df
                 n = len(display_df)
-                # 封顶时在表头注明，提示完整数据位置
-                first_header = "交易时间" if total <= cap else f"交易时间（仅显示前 {cap:,}/共 {total:,} 笔，完整见 trades.csv）"
-                headers = [first_header, "证券代码", "交易方向", "成交价格", "成交数量", "成交金额", "手续费", "持仓资金", "可用资金", "总资产"]
+                # 封顶时在页签上注明；写在表头里会被列宽截断
+                self.tab_widget.setTabText(0, "交易记录" if total <= cap else f"交易记录（前 {cap:,} 笔，共 {total:,} 笔）")
+                self.tab_widget.setTabToolTip(0, "" if total <= cap else "全部成交在结果文件夹的 trades.csv 里，点右上角“导出回测结果”打开")
+                headers = ["交易时间", "证券代码", "交易方向", "成交价格", "成交数量", "成交金额", "手续费", "持仓资金", "可用资金", "总资产"]
                 table.clearContents()
                 table.setColumnCount(len(headers))
                 table.setHorizontalHeaderLabels(headers)
@@ -2868,9 +2607,8 @@ class BacktestResultWindow(QMainWindow):
 
                 buy_color = QColor('#ff4444')   # 买入红色
                 sell_color = QColor('#007acc')  # 卖出蓝色
-                # 用位置索引(.iloc)迭代，避免 iterrows 的原始索引非 0 起导致 setItem 行号错位
-                for r in range(n):
-                    row = display_df.iloc[r]
+                # 行号按显示顺序从 0 数；逐行取 iloc 在上万行时要好几秒，先一次转成字典
+                for r, row in enumerate(display_df.to_dict('records')):
                     time_item = QTableWidgetItem(str(row['time']))
                     time_item.setTextAlignment(Qt.AlignCenter)
                     table.setItem(r, 0, time_item)
@@ -2967,7 +2705,7 @@ class BacktestResultWindow(QMainWindow):
                 
                 for i, row in daily_stats_df.iterrows():
                     # 日期
-                    date_item = QTableWidgetItem(str(row['date']))
+                    date_item = QTableWidgetItem(str(row['date'])[:10])
                     date_item.setTextAlignment(Qt.AlignCenter)
                     table.setItem(i, 0, date_item)
                     
@@ -3482,7 +3220,7 @@ class BacktestResultWindow(QMainWindow):
             
             # 设置标题和标签
             # ax.set_title("收益率分布", fontsize=12, fontweight='bold', color='#e8e8e8', pad=10)
-            ax.set_xlabel("日收益率", fontsize=10, color='#a0a0a0')
+            ax.xaxis.set_major_formatter(ticker.PercentFormatter(1.0))
             ax.set_ylabel("频次", fontsize=10, color='#a0a0a0')
             
             # 检查数据是否足够
@@ -3518,7 +3256,7 @@ class BacktestResultWindow(QMainWindow):
                 ax.axvline(0, color='#ffffff', linestyle='dashed', linewidth=1)
                 
                 # 添加图例
-                ax.text(0.95, 0.95, f"均值: {mean:.4f}\n标准差: {std:.4f}", 
+                ax.text(0.95, 0.95, f"均值: {mean:.2%}\n标准差: {std:.2%}", 
                        transform=ax.transAxes, fontsize=10, color='#e8e8e8',
                        verticalalignment='top', horizontalalignment='right',
                        bbox=dict(boxstyle='round', facecolor='#333333', alpha=0.5))
@@ -3532,9 +3270,6 @@ class BacktestResultWindow(QMainWindow):
             # 设置边框颜色
             for spine in ax.spines.values():
                 spine.set_color('#404040')
-            
-            # 调整布局
-            self.returns_dist_figure.tight_layout()
             
             # 重绘图表
             self.returns_dist_canvas.draw()
@@ -3581,8 +3316,10 @@ class BacktestResultWindow(QMainWindow):
                     pivot_table[month] = np.nan  # 添加缺失的月份列
             pivot_table = pivot_table.reindex(columns=all_months)  # 按月份顺序重排列
             
-            # 绘制热力图
-            im = ax.imshow(pivot_table, cmap='RdYlGn_r', aspect='auto')
+            # 绘制热力图：涨红跌绿，以 0 为中间色；不对称的话涨得少的月份会偏绿
+            pivot_table = pivot_table * 100
+            limit = max(float(np.nanmax(np.abs(pivot_table.to_numpy(dtype=float)))), 0.01)
+            im = ax.imshow(pivot_table, cmap='RdYlGn_r', aspect='auto', vmin=-limit, vmax=limit)
             
             # 设置标题
             # ax.set_title("月度收益率热力图", fontsize=12, fontweight='bold', color='#e8e8e8', pad=10)
@@ -3611,21 +3348,15 @@ class BacktestResultWindow(QMainWindow):
                     if month in pivot_table.columns and year in pivot_table.index:
                         value = pivot_table.loc[year, month]
                         if not pd.isna(value):
-                            text_color = 'black' if abs(value) > 0.05 else 'white'
-                            ax.text(j, i, f"{value:.2%}", ha="center", va="center", 
-                                  color=text_color, fontsize=9)
-            
-            # 设置x轴和y轴标签
-            ax.set_xlabel("月份", fontsize=10, color='#a0a0a0')
-            ax.set_ylabel("年份", fontsize=10, color='#a0a0a0')
+                            # 中间色很浅用黑字，两端的深红深绿用白字；单位写在色条上，格子窄时才放得下
+                            text_color = 'white' if abs(value) > limit * 0.7 else 'black'
+                            ax.text(j, i, f"{value:+.1f}", ha="center", va="center",
+                                    color=text_color, fontsize=9)
             
             # 添加颜色条
             cbar = self.monthly_returns_figure.colorbar(im, ax=ax)
             cbar.ax.tick_params(colors='#a0a0a0')
-            cbar.set_label('月度收益率', color='#a0a0a0')
-            
-            # 调整布局
-            self.monthly_returns_figure.tight_layout()
+            cbar.set_label('%', color='#a0a0a0')
             
             # 重绘图表
             self.monthly_returns_canvas.draw()

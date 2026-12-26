@@ -141,6 +141,16 @@ class TdxClient:
         return self._request(dict(kind="refresh", stock_list=list(stocks), period=period), self.refresh_timeout)
 
     def _request(self, fields, limit):
+        try:
+            return self._request_once(fields, limit)
+        except TdxError as exc:
+            # 官方组件偶尔会让取数进程崩掉（2026-12-25 实测约千次一次，“PyEval_SaveThread”）；
+            # 请求都是只读的，换个新进程再问一次。超时、接口报错不重试。
+            if exc.code != "TDX_PROTOCOL_ERROR" or self.quarantined:
+                raise
+            return self._request_once(fields, limit)
+
+    def _request_once(self, fields, limit):
         request_id = uuid.uuid4().hex
         folder = self.work_dir / request_id
         folder.mkdir(parents=True)

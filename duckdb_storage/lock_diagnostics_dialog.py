@@ -479,9 +479,7 @@ class DatabaseOccupancyDialog(QDialog):
         layout = QVBoxLayout(self)
 
         intro = QLabel(
-            "这里显示当前数据目录中由系统检测到的 DuckDB 文件句柄。默认检查当前看海量化、"
-            "所有 Python 任务及常见数据库工具；无明显数据库特征的系统进程会跳过，避免 Windows "
-            "句柄接口卡死。扫描只读，不会主动打开数据库。"
+            "列出正占用当前数据目录的进程（看海量化、Python 任务和常见数据库工具）。只读检测，不改数据。"
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -502,6 +500,7 @@ class DatabaseOccupancyDialog(QDialog):
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
+        self.table.setWordWrap(False)  # 否则长命令行在第一个“\\”处断开，只显示“C:…”
         self.table.verticalHeader().setVisible(False)
         header = self.table.horizontalHeader()
         for column in (0, 1, 2, 3, 5):
@@ -639,16 +638,15 @@ class DatabaseOccupancyDialog(QDialog):
 
         pieces = [
             f"检测到 {len(result.records)} 个占用进程",
-            f"已纳入检测 {result.scanned_processes} 个数据库相关进程",
-            f"成功读取 {result.successfully_checked_processes} 个进程的文件句柄",
+            f"检查了 {result.scanned_processes} 个相关进程",
         ]
         if result.inaccessible_processes:
             pieces.append(
-                f"其中 {result.inaccessible_processes} 个相关进程因权限、超时或退出无法检查"
+                f"其中 {result.inaccessible_processes} 个因权限、超时或已退出没能检查"
             )
         if result.skipped_processes:
             pieces.append(
-                f"已跳过 {result.skipped_processes} 个无明显数据库特征的系统进程"
+                f"跳过 {result.skipped_processes} 个无关的系统进程"
             )
         if result.errors:
             pieces.append("部分诊断信息：" + "；".join(result.errors[:3]))

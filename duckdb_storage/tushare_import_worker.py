@@ -35,6 +35,7 @@ from .incremental import (
     validate_overwrite_frame,
     validate_overwrite_frame_with_daily_evidence,
 )
+from khTz import cn_now  # 按北京时间判断今天和收盘（2026-12-25）
 
 logger = logging.getLogger(__name__)
 
@@ -249,7 +250,7 @@ class TushareImportThread(QThread):
 
         try:
             self.status.emit("检查基准指数 000300.SH 数据...")
-            end_date = latest_trade_date or datetime.now().strftime("%Y%m%d")
+            end_date = latest_trade_date or cn_now().strftime("%Y%m%d")
             end_dt = datetime.strptime(end_date[:8], "%Y%m%d")
             start_date = (end_dt - timedelta(days=365 * 20)).strftime("%Y%m%d")
             plan_expected_dates = ()

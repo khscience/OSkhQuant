@@ -273,6 +273,7 @@ def test_stock_analysis_pnl_axis_matches_price_axis(qapp_offscreen):
     window.ax_price = window.figure.add_subplot(211)
     window.ax_pnl = window.figure.add_subplot(212)
     window.canvas = SimpleNamespace(draw=lambda: None, draw_idle=lambda: None)
+    window._hover = SimpleNamespace(reset=lambda *artists: artists)
     window.font_scale = 1.0
     window.daily_trades = {}
     window.kline_load_error = None

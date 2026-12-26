@@ -109,6 +109,21 @@ def _move_unreplayable_wal(db_path):
     return target
 
 
+# tick 五档盘口：界面和配置里写 askPrice，库里是 askPrice1~askPrice5 五列
+_TICK_BOOK_FIELDS = ("askPrice", "bidPrice", "askVol", "bidVol")
+_TICK_BOOK_COLS = {f"{field}{level}" for field in _TICK_BOOK_FIELDS for level in range(1, 6)}
+
+
+def expand_tick_book_fields(fields):
+    """把 askPrice/bidPrice/askVol/bidVol 换成库里的五档列名，其余字段原样保留；空列表原样返回。"""
+    if not fields:
+        return fields
+    expanded = []
+    for field in fields:
+        expanded.extend([f"{field}{level}" for level in range(1, 6)] if field in _TICK_BOOK_FIELDS else [field])
+    return list(dict.fromkeys(expanded))
+
+
 class StockDB:
     """
     单只股票的数据库操作类
@@ -934,6 +949,21 @@ class StockDB:
                     df_save[col] = datetime.now()
                 else:
                     df_save[col] = None
+
+        # 2026-12-25：来源不带停牌标志（通达信、Tushare、BaoStock）时，
+        # 日线里当天有成交量的行记 0（正常交易）。此前这些行存成空值，读的一侧把空值
+        # 当停牌处理，这些日线会被整体判成不能买卖。
+        # 成交量为 0 或缺失的行仍留空：不能据此认定停牌；调用方自己带了这一列时原样保存。
+        # 只处理日线：分钟表很大，多一个非空列会让增量合并多扫一遍历史。
+        if (
+            period == '1d'
+            and 'suspendFlag' not in provided_columns
+            and 'volume' in provided_columns
+        ):
+            traded = pd.to_numeric(df_save['volume'], errors='coerce') > 0
+            suspend_flag = pd.Series(pd.NA, index=df_save.index, dtype='Int64')
+            suspend_flag[traded] = 0
+            df_save['suspendFlag'] = suspend_flag
 
         # 只保留表结构中的列，并按照表结构顺序排列
         df_save = df_save[table_columns]
@@ -2104,33 +2134,40 @@ class StockDB:
             _K2T = {'close': 'lastPrice', 'preClose': 'lastClose', 'settelementPrice': 'lastSettlementPrice',
                     'openInterest': 'openInt', 'suspendFlag': 'stockStatus'}
             cols = []
-            for f in fields:
+            for f in expand_tick_book_fields(fields):
                 if f == 'time':
                     continue
                 if f in _TICK_COLS:
                     cols.append(f)
                 elif f in _K2T:
                     cols.append(f"{_K2T[f]} AS {f}")
+                elif f in _TICK_BOOK_COLS:
+                    cols.append(f)
                 # 否则 tick 无此字段, 跳过
             field_str = ', '.join(['time'] + cols)
         else:
+            cols = []
             field_str = '*'
 
         # 构建查询
-        sql = f"SELECT {field_str} FROM tick WHERE 1=1"
         params = []
+        where = ""
 
         if start_time:
-            sql += " AND time >= ?"
+            where += " AND time >= ?"
             params.append(self._parse_time(start_time))
 
         if end_time:
-            sql += " AND time <= ?"
+            where += " AND time <= ?"
             params.append(self._parse_time(end_time, is_end_time=True))
 
-        sql += " ORDER BY time"
-
         try:
+            if any(c in _TICK_BOOK_COLS for c in cols):
+                # 有的来源没有五档盘口；缺列时只少这几列，不能让整只股票读不出来
+                existing = {d[0] for d in self.conn.execute(f"SELECT * FROM tick LIMIT 0").description}
+                cols = [c for c in cols if c not in _TICK_BOOK_COLS or c in existing]
+                field_str = ', '.join(['time'] + cols)
+            sql = f"SELECT {field_str} FROM tick WHERE 1=1{where} ORDER BY time"
             df = self.conn.execute(sql, params).fetchdf()
             # 移除内部字段
             if 'update_time' in df.columns:

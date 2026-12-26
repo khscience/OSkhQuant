@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 from typing import Any, Mapping
 
 import kh_settings as global_settings
@@ -164,6 +165,62 @@ def strip_runtime_config(
             cfg["dynamic_load"] = cleaned_dynamic
         else:
             cfg.pop("dynamic_load", None)
+    return cfg
+
+
+# 界面保存时不再写的旧键：已由其它字段取代，留着会和新值打架
+_SUPERSEDED_KEYS = {
+    "data": {"stock_list_file", "stock_pool"},
+    "backtest": {"pre_trigger", "post_trigger"},
+}
+
+
+def carry_unmanaged_config(new_config: Mapping[str, Any], old_config: Mapping[str, Any] | None) -> dict:
+    """界面按控件重新生成配置，没有对应控件的键（策略参数、撮合设置等）从旧配置原样搬过来。"""
+    cfg = copy.deepcopy(dict(new_config or {}))
+    old = strip_runtime_config(old_config or {})
+    for key, value in old.items():
+        if key not in cfg:
+            cfg[key] = value
+        elif isinstance(cfg[key], Mapping) and isinstance(value, Mapping):
+            skip = _SUPERSEDED_KEYS.get(key, ())
+            for name, item in value.items():
+                if name not in cfg[key] and name not in skip:
+                    cfg[key][name] = item
+    # 软件设置里没填时，不要把配置里原有的账号和客户端路径清空
+    for section, name in (("account", "account_id"), ("system", "userdata_path")):
+        kept = (old.get(section) or {}).get(name) if isinstance(old.get(section), Mapping) else None
+        if kept and isinstance(cfg.get(section), Mapping) and not cfg[section].get(name):
+            cfg[section][name] = kept
+    return cfg
+
+
+def normalize_loaded_config(config: Any) -> dict:
+    """打开 .kh 后把手写时常见的写法统一：2025-01-01 → 20250101，股票池写成一个字符串时拆成列表。"""
+    if not isinstance(config, Mapping):
+        raise ValueError("这个文件的内容不是看海配置")
+    cfg = copy.deepcopy(dict(config))
+    for section in ("backtest", "data", "market_callback", "account", "system"):
+        if section in cfg and not isinstance(cfg[section], Mapping):
+            cfg[section] = {}
+    backtest = cfg.get("backtest") or {}
+    for key in ("start_time", "end_time"):
+        digits = re.sub(r"\D", "", str(backtest.get(key) or ""))
+        if len(digits) >= 8 and digits != backtest.get(key):
+            backtest[key] = digits[:8]
+    if "benchmark" in backtest and backtest["benchmark"] is None:
+        backtest["benchmark"] = ""
+    trigger = backtest.get("trigger")
+    if isinstance(trigger, Mapping) and isinstance(trigger.get("custom_times"), str):
+        trigger["custom_times"] = [t for t in re.split(r"[\s,，;；]+", trigger["custom_times"]) if t]
+    data = cfg.get("data") or {}
+    for key in ("stock_list", "stock_pool"):
+        if isinstance(data.get(key), str):
+            data[key] = [t for t in re.split(r"[\s,，;；]+", data[key]) if t]
+    callback = cfg.get("market_callback") or {}
+    for key in ("pre_market_enabled", "post_market_enabled"):
+        if key in callback and not isinstance(callback[key], bool):
+            callback[key] = str(callback[key]).strip().lower() in ("1", "true", "yes", "on")
     return cfg
 
 

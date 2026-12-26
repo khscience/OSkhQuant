@@ -33,7 +33,8 @@ def _method(filename, class_name, method_name, namespace):
 def _layout_namespace():
     return _module_defs(
         "GUIkhQuant.py",
-        {"MAIN_SPLITTER_RATIOS", "MAIN_SPLITTER_STATE_KEY", "main_splitter_default_sizes"},
+        {"MAIN_SPLITTER_RATIOS", "MAIN_SPLITTER_STATE_KEY", "main_splitter_default_sizes", "fit_splitter_sizes",
+         "saved_splitter_sizes"},
         {},
     )
 
@@ -62,7 +63,7 @@ class _Settings(dict):
         self[key] = value
 
 
-def _splitter_gui(saved=None):
+def _splitter_gui(saved=None, left=0, widen_to=None):
     from PyQt5.QtCore import Qt
     from PyQt5.QtWidgets import QApplication, QSplitter, QWidget
     app = QApplication.instance() or QApplication([])
@@ -76,7 +77,8 @@ def _splitter_gui(saved=None):
     settings = _Settings()
     if saved is not None:
         settings[ns["MAIN_SPLITTER_STATE_KEY"]] = saved
-    gui = SimpleNamespace(main_splitter=splitter, settings=settings)
+    gui = SimpleNamespace(main_splitter=splitter, settings=settings, _left_panel_width=lambda: left, isMaximized=lambda: False,
+                          center_window=lambda: widen_to and splitter.resize(widen_to, 600))
     init = _method("GUIkhQuant.py", "KhQuantGUI", "_init_main_splitter_sizes", ns)
     return app, ns, gui, init
 
@@ -104,6 +106,55 @@ def test_dragged_sizes_are_restored_from_settings():
     init(gui)
     app.processEvents()
     assert gui.main_splitter.sizes() == dragged
+    gui.main_splitter.close()
+
+
+def test_left_panel_gets_its_content_width():
+    """右栏的最小宽度超过它按比例分到的宽度时，先从富余的栏匀，不能让左栏多出横向滚动条。"""
+    fit = _layout_namespace()["fit_splitter_sizes"]
+    assert fit([562, 399, 519], [557, 391, 532]) == [557, 391, 532]
+    assert fit([760, 540, 700], [557, 391, 532]) == [760, 540, 700]
+    assert fit([380, 270, 350], [557, 391, 532]) == [77, 391, 532]  # 都放不下时左栏让，它有滚动条
+    app, ns, gui, init = _splitter_gui(left=900)
+    init(gui)
+    app.processEvents()
+    assert gui.main_splitter.sizes()[0] == 900
+    for dragged, wanted in ((890, 900), (600, 600)):  # 只差一点的补上，拖得更窄的照用户的来
+        gui.main_splitter.setSizes([dragged, 700, 2000 - dragged - 700])
+        gui.settings.setValue(ns["MAIN_SPLITTER_STATE_KEY"], gui.main_splitter.saveState())
+        init(gui)
+        app.processEvents()
+        assert abs(gui.main_splitter.sizes()[0] - wanted) <= 6
+    gui.main_splitter.close()
+
+
+def test_left_panel_is_not_cut_after_moving_to_a_smaller_window():
+    """在大窗口里拖好的宽度，换到小窗口会按比例缩：左栏当时放得下，就不能缩到放不下。"""
+    app, ns, gui, init = _splitter_gui(left=540)
+    for dragged, wanted in ((630, 540), (400, 280)):
+        gui.main_splitter.resize(2200, 600)
+        gui.main_splitter.setSizes([dragged, 660, 2200 - dragged - 660])
+        app.processEvents()
+        gui.settings.setValue(ns["MAIN_SPLITTER_STATE_KEY"], gui.main_splitter.saveState())
+        gui.main_splitter.resize(1480, 600)
+        app.processEvents()
+        init(gui)
+        app.processEvents()
+        assert abs(gui.main_splitter.sizes()[0] - wanted) <= 12
+    gui.main_splitter.close()
+
+
+def test_window_is_widened_before_columns_are_divided():
+    """窗口显示后才量得准要多宽：先加宽再分栏，反过来左栏会不够。"""
+    app, ns, gui, init = _splitter_gui(left=557, widen_to=1500)
+    for index, width in ((1, 391), (2, 532)):
+        gui.main_splitter.widget(index).setMinimumWidth(width)
+    gui.main_splitter.resize(1330, 600)
+    app.processEvents()
+    init(gui)
+    gui.center_window()  # 主程序随后还会再调一次
+    app.processEvents()
+    assert gui.main_splitter.sizes()[0] >= 557
     gui.main_splitter.close()
 
 

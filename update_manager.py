@@ -117,7 +117,7 @@ class UpdateManager(QObject):
             msg.setTextFormat(Qt.RichText)
             msg.setText(
                 f"发现新版本 {version_info.get('version', '')}"
-                f"<br>下载地址：<a href=\"{download_url}\">{download_url}</a>"
+                f"<br>下载地址：<a href=\"{download_url}\" style=\"color:#4ea1ff\">{download_url}</a>"
                 f"<br>也可以在 GitHub / Gitee 的 Releases 页面下载。"
             )
             msg.setInformativeText(f"更新说明：\n{version_info.get('description', '无更新说明')}")

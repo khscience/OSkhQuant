@@ -14,6 +14,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 EMPTY_MESSAGE = "请先在股票池设置里添加股票"
+_RUN_INPUT_ERROR = None  # 需要模拟“运行前检查不通过”时临时换成异常
 
 
 def _method(filename, class_name, method_name, namespace):
@@ -111,7 +112,7 @@ def _click_start(tmp_path, ui_stocks, runtime_stocks, read_error=None, runtime_e
         _build_runtime_config_for_run=MagicMock(return_value=runtime, side_effect=runtime_error),
         log_message=MagicMock(), log_error=MagicMock(),
         get_run_mode=lambda: "backtest", _check_data_integrity_before_backtest=MagicMock(return_value=True),
-        _resolve_strategy_file_path=lambda path: path,
+        _resolve_strategy_file_path=lambda path: path, _check_run_inputs=MagicMock(side_effect=_RUN_INPUT_ERROR), _finish_previous_run=MagicMock(),
         debug_mode_enabled=False, strategy_is_running=False,
         on_strategy_error=MagicMock(), update_status=MagicMock(), on_strategy_finished=MagicMock(), on_debug_server_started=MagicMock(),
         start_action=MagicMock(), stop_action=MagicMock(), progress_bar=MagicMock(), progress_text=MagicMock(), progress_container=MagicMock(), status_label=MagicMock(),
@@ -184,3 +185,13 @@ framework.run()
     assert p.returncode != 0
     assert EMPTY_MESSAGE in p.stderr
     assert not (tmp_path / "backtest_results").exists()
+
+
+@pytest.mark.parametrize("problem", ["请先选择策略文件", "初始资金必须大于 0，现在是 0"])
+def test_gui_bad_run_input_stops_before_any_side_effect(problem, tmp_path, monkeypatch):
+    monkeypatch.setitem(_click_start.__globals__, "_RUN_INPUT_ERROR", ValueError(problem))
+    gui, box, callback, factory, _ = _click_start(tmp_path, ["600036.SH"], ["600036.SH"])
+    box.warning.assert_called_once_with(gui, "无法开始回测", problem)
+    gui._finish_previous_run.assert_not_called()
+    callback.assert_not_called()
+    factory.assert_not_called()

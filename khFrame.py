@@ -3,6 +3,7 @@ import time
 import bisect
 import datetime
 import inspect
+import re
 import traceback
 import importlib.util
 from typing import Dict, List, Optional, Union, Any
@@ -158,6 +159,33 @@ def _mark_error_logged(error) -> None:
         setattr(error, _ERROR_LOGGED_ATTR, True)
     except Exception:
         pass
+
+
+def describe_strategy_error(error, strategy_file=None) -> str:
+    """出错提示：错误本身，加上它发生在策略文件的哪一行；不是策略里的错误时只返回原来的文字。"""
+    text = str(error)
+    try:
+        if not strategy_file:
+            return text
+        target = os.path.normcase(os.path.abspath(strategy_file))
+        name = os.path.basename(strategy_file)
+        if isinstance(error, AttributeError):
+            missing = re.search(r"module '[^']*' has no attribute '(init|khHandlebar)'", text)
+            if missing:
+                return f"策略文件 {name} 里没有 {missing.group(1)} 函数，请补上后再运行"
+        if isinstance(error, SyntaxError) and error.filename and os.path.normcase(os.path.abspath(error.filename)) == target:
+            line, code = error.lineno, (error.text or "").strip()
+            text = error.msg
+        else:
+            frames = [f for f in traceback.extract_tb(error.__traceback__)
+                      if os.path.normcase(os.path.abspath(f.filename)) == target]
+            if not frames:
+                return text
+            line, code = frames[-1].lineno, (frames[-1].line or "").strip()
+        code = f"：{code[:80]}" if code else ""
+        return f"{type(error).__name__}: {text}（{name} 第 {line} 行{code}）"
+    except Exception:
+        return str(error)
 
 
 def is_error_logged(error) -> bool:
@@ -844,9 +872,11 @@ from khTrade import (  # noqa: E402  撮合规则公共函数，与交易管理�
     order_price_outside_limits as _match_order_price_outside_limits,
     is_one_line_board as _match_is_one_line_board,
     match_warn_once as _match_warn_once,
+    _date8 as _match_date8,
     limit_rate_for as _match_limit_rate_for,
 )
 from security_type_utils import is_listed_fund_code as _match_is_fund  # noqa: E402
+from security_type_utils import is_convertible_bond_code as _match_is_bond  # noqa: E402
 
 # 撮合检查依赖的行情字段：(可接受的字段名, 缺失时的影响说明)
 _MATCH_FIELD_OHLC = (
@@ -1109,7 +1139,8 @@ class PendingOrderManager:
             order_type = order["order_type"]
             price_limit_enabled = match_config.get("price_limit", {}).get("enabled", True)
             field_specs = list(_MATCH_FIELD_OHLC)
-            if price_limit_enabled:
+            _bar_pre_close = getattr(self, "bar_pre_close_used", None)  # 由框架注入；没注入按用行情自带的昨收算
+            if price_limit_enabled and (not callable(_bar_pre_close) or _bar_pre_close()):
                 field_specs.append(_MATCH_FIELD_PRE_CLOSE)
             if match_config.get("volume_limit", {}).get("enabled", False):
                 field_specs.append(_MATCH_FIELD_VOLUME)
@@ -1346,11 +1377,13 @@ class PendingOrderManager:
             - 已触发的止损单：不检查委托价，做一字板与收盘封板检测；
             - 市价单（部分成交剩余量）：不检查委托价，仅一字板不可成交。
         """
-        pre_close = _match_pre_close(market_data)
+        code = order["code"]
+        # pre_close_resolver 由框架注入，和交易管理器 resolve_pre_close 同一口径
+        _resolve = getattr(self, "pre_close_resolver", None)
+        pre_close = _resolve(code, market_data) if callable(_resolve) else _match_pre_close(market_data)
         if pre_close <= 0:
             return True
 
-        code = order["code"]
         action = order["action"]
 
         limit_rate = self._get_limit_rate(code, market_data)
@@ -1655,12 +1688,8 @@ class CustomTimeTrigger(TriggerBase):
         """
         super().__init__(framework)
         # 解析时间字符串为秒数（从午夜开始）
-        self.trigger_seconds = []
-        for time_str in custom_times:
-            h, m, s = map(int, time_str.split(':'))
-            seconds = h * 3600 + m * 60 + s
-            self.trigger_seconds.append(seconds)
-        self.trigger_seconds.sort()
+        from khConfig import parse_trigger_time, trigger_time_list
+        self.trigger_seconds = sorted({parse_trigger_time(t) for t in trigger_time_list({"custom_times": custom_times})})
         # 去重状态: 每个交易日每个设定点最多触发一次
         self._fired_date = None
         self._fired_points = set()
@@ -1994,6 +2023,8 @@ class KhQuantFramework:
             extra_base_dirs=[os.path.dirname(os.path.abspath(__file__))],
         )
         self.is_running = False  # 运行状态标识
+        self.cancelled_by_user = False  # 开始前的提示框里选了“停止运行”
+        self._new_result_dir = None  # 本次新建的结果目录
         self.save_results_on_stop = True  # 停止时是否保存结果（默认True保持向后兼容）
         self.external_stop_requested = False
         self._duckdb_lock_skipped = []
@@ -2072,6 +2103,8 @@ class KhQuantFramework:
         
         # 初始化交易管理器
         self.trade_mgr = KhTradeManager(self.config, self)
+        # 分钟回测、复权回测的涨跌停昨收取上一交易日日线收盘价（不复权日线、逐笔返回 None，照旧用行情自带的昨收）
+        self.trade_mgr.pre_close_resolver = self._adjusted_pre_close
         
         # 清除可能存在的历史数据缓存，确保每次运行都是干净的状态
         if hasattr(self, 'historical_data_ref'):
@@ -2108,6 +2141,8 @@ class KhQuantFramework:
 
         # 初始化挂单管理器（始终创建）
         self.pending_order_mgr = PendingOrderManager(self._match_config)
+        self.pending_order_mgr.pre_close_resolver = self._match_pre_close_for_limits
+        self.pending_order_mgr.bar_pre_close_used = self._bar_pre_close_used
 
         # 预初始化 record_results 用到的缓存字典，避免每次调用做 hasattr 守卫检查
         self._cached_timestamp   = {}
@@ -2686,7 +2721,7 @@ class KhQuantFramework:
 
         except Exception as e:
             if not is_error_logged(e):
-                logging.error("框架运行异常: " + str(e), exc_info=True)
+                logging.error("框架运行异常: " + describe_strategy_error(e, getattr(self, "strategy_file", None)), exc_info=True)
                 _mark_error_logged(e)
             raise  # 重新抛出异常
             
@@ -2711,6 +2746,24 @@ class KhQuantFramework:
             
             self.stop()
             self._cleanup_runtime_state(stage="run_end")
+            self._remove_empty_result_dir()
+
+    def _remove_empty_result_dir(self):
+        """中途停止或出错、没有保存结果时，删掉本次新建的空壳目录。
+
+        只删里面除了自动生成的 benchmark.csv 没有别的文件的；有任何其他内容都原样保留。
+        """
+        result_dir, self._new_result_dir = self._new_result_dir, None
+        if not result_dir or not os.path.isdir(result_dir):
+            return
+        try:
+            if set(os.listdir(result_dir)) <= {"benchmark.csv"}:
+                benchmark_file = os.path.join(result_dir, "benchmark.csv")
+                if os.path.exists(benchmark_file):
+                    os.remove(benchmark_file)
+                os.rmdir(result_dir)
+        except OSError as e:
+            logging.warning(f"清理未保存结果的目录失败（不影响使用）: {e}")
 
     def get_stock_list(self):
         """读取用户指定的股票池；空池或读取失败均中止运行。"""
@@ -2776,11 +2829,14 @@ class KhQuantFramework:
 
         - tick：lastPrice（市价/止损成交参考价）、open/high/low（触价判断）、volume、
           lastClose（tick 的昨收价字段，用于涨跌停）；
-        - K线：open/high/low/volume，以及不复权行情的 preClose。
-          复权行情不强制 preClose：库中 preClose 为不复权口径，与复权 OHLC 混用会算出
-          错误的涨跌停价；用户自行勾选时由口径一致性检查兜底（越界则跳过涨跌停校验）。
+        - K线：open/high/low/volume，以及不复权行情的 preClose（不复权日线用它算涨跌停）。
+          分钟回测和复权回测的涨跌停用上一交易日的日线收盘价（_adjusted_pre_close），
+          行情里有没有 preClose、用户勾没勾都一样；以前复权回测没勾就不校验。
         """
         if str(data_period or "").lower() == "tick":
+            adjust = (self.config.config_dict.get("data", {}) or {}).get("dividend_type", "none")
+            if str(adjust or "none").lower() != "none":
+                logging.warning("Tick 数据没有复权价，本次按不复权价回测；复权类型的选择只对 khHistory 等 K 线数据有效")
             return ["lastPrice", "open", "high", "low", "volume", "lastClose"]
         fields = ["open", "high", "low", "volume"]
         dividend_type = str(
@@ -2789,9 +2845,114 @@ class KhQuantFramework:
         if dividend_type == "none":
             fields.append("preClose")
         else:
-            logging.info(f"复权口径({dividend_type})下不强制加载不复权的 preClose，"
-                         f"未勾选 preClose 时涨跌停校验不生效")
+            logging.info(f"复权口径({dividend_type})的涨跌停价按上一交易日的日线收盘价计算，"
+                         f"不用行情里的前收价(preClose)，勾不勾选都一样")
         return fields
+
+    def _match_pre_close_for_limits(self, code, market_data):
+        """挂单路径用的昨收价：与交易管理器 resolve_pre_close 同一口径。"""
+        resolve = getattr(getattr(self, "trade_mgr", None), "resolve_pre_close", None)
+        if callable(resolve):
+            return resolve(code, market_data)
+        return _match_pre_close(market_data)
+
+    def _read_local_daily(self, code, fields, dividend_type, start_time="", end_time=""):
+        """读一只证券的本地日线，返回 {字段: {日期 YYYYMMDD: 数值}}，不含空值；只读本地，不触发下载。"""
+        kwargs = {
+            "field_list": fields, "stock_list": [code], "period": "1d", "start_time": start_time,
+            "end_time": end_time, "dividend_type": dividend_type, "fill_data": False,
+        }
+        data = self.data_source_mgr.get_market_data(**kwargs)
+        out = {}
+        for field in fields:
+            frame = data.get(field) if isinstance(data, dict) else None
+            if isinstance(frame, pd.DataFrame) and code in frame.index:
+                row = pd.to_numeric(frame.loc[code], errors="coerce").dropna()
+                out[field] = {str(col).replace("-", "")[:8]: float(val) for col, val in row.items()}
+        return out
+
+    def _previous_daily_close(self, code, bar_dt, dividend_type):
+        """上一交易日的日线收盘价：早于当天、30 天以内（覆盖长假）的最后一根；没有返回 0。
+
+        第一次用到某只股票时把整段回测区间的日线一次读好，之后各天直接查，不再读库。
+        """
+        def date8(day, shift=0):
+            return (day - datetime.timedelta(days=shift)).strftime("%Y%m%d")
+
+        oldest, yesterday = date8(bar_dt, 30), date8(bar_dt, 1)
+        cache = self.__dict__.setdefault("_daily_close_cache", {})
+        cached = cache.get((code, dividend_type))
+        if cached is None or oldest < cached[0] or yesterday > cached[1]:
+            bt = self.config.config_dict.get("backtest", {}) or {}
+            begin, end = _match_date8(bt.get("start_time")), _match_date8(bt.get("end_time"))
+            begin = min(oldest, date8(datetime.datetime.strptime(begin, "%Y%m%d"), 30)) if len(begin) == 8 else oldest
+            end = max(yesterday, end) if len(end) == 8 else yesterday
+            closes = self._read_local_daily(code, ["close"], dividend_type, begin, end).get("close", {})
+            days = sorted(day for day, close in closes.items() if close > 0)
+            cached = cache[(code, dividend_type)] = (
+                begin, end, np.array(days, dtype=np.int64), np.array([closes[day] for day in days], dtype=float))
+        _, _, days, closes = cached
+        i = int(np.searchsorted(days, int(date8(bar_dt)))) - 1
+        return float(closes[i]) if i >= 0 and days[i] >= int(oldest) else 0.0
+
+    def _bar_pre_close_used(self) -> bool:
+        """涨跌停是否用行情自带的昨收价。
+
+        不复权日线（preClose）和逐笔（lastClose）用；分钟回测、复权回测改取上一交易日的日线收盘价，
+        见 _adjusted_pre_close。
+        """
+        data_cfg = self.config.config_dict.get("data", {}) or {}
+        period = str(getattr(self, "_loaded_data_period", "") or data_cfg.get("kline_period", "") or "").lower()
+        if period == "tick":
+            return True
+        dividend_type = str(data_cfg.get("dividend_type", "none") or "none").strip().lower()
+        return dividend_type == "none" and period in ("", "1d")
+
+    def _adjusted_pre_close(self, code, market_data):
+        """分钟回测、复权回测里涨跌停用的昨收价：上一交易日的日线收盘价（2026-12-09）。
+
+        库里 preClose 是不复权价。前/后复权序列是连续的：上一交易日的复权收盘价就是当日的
+        复权昨收（除权日也成立），所以按回测的复权口径取上一交易日日线收盘价。
+
+        2026-12-11：分钟 K 线的 preClose 是“上一分钟收盘价”（QMT 口径），不是昨收。
+        不复权分钟回测原先直接拿它算涨跌停，涨停价变成上一分钟 ×1.1，封板也能买进；
+        现改为与复权回测同样取上一交易日日线收盘（不复权）。
+
+        行情里有没有 preClose 都取日线，不看 market_data（2026-12-26）。
+
+        Returns:
+            None —— 不复权日线或 tick 回测，行情自带的昨收即可用；
+            0.0  —— 取不到（如缺日线），调用方跳过涨跌停校验，不按错误口径误拒；
+            其余 —— 上一交易日收盘价（按回测复权口径）。
+        """
+        if self._bar_pre_close_used():
+            return None
+        if _match_is_bond(code):
+            return 0.0  # 可转债的涨跌幅规则和股票不同，这里不按股票的 10% 检查
+        data_cfg = self.config.config_dict.get("data", {}) or {}
+        dividend_type = str(data_cfg.get("dividend_type", "none") or "none").strip().lower()
+        bar_dt = getattr(self, "_current_bar_dt", None)
+        if not isinstance(bar_dt, datetime.datetime):
+            return 0.0
+        date8 = bar_dt.strftime("%Y%m%d")
+        cache = self.__dict__.setdefault("_adjusted_pre_close_cache", {})
+        key = (code, date8, dividend_type)
+        if key in cache:
+            return cache[key]
+        value = 0.0
+        try:
+            value = self._previous_daily_close(code, bar_dt, dividend_type)
+        except Exception as exc:
+            logging.debug(f"{code} {date8} 取日线昨收失败: {exc}")
+        if value <= 0:
+            _match_warn_once(
+                self,
+                f"adjusted_pre_close:{code}",
+                f"{code} 取不到 {date8} 的上一交易日日线收盘价（没有下载日线、当天刚上市，或停牌超过 30 天），"
+                f"算不出涨跌停价，这样的日子不检查涨跌停（同一股票仅提示一次）",
+            )
+        cache[key] = value
+        return value
 
     def _check_volume_limit(self, signal: dict, market_data: dict) -> tuple:
         """成交量限制校验
@@ -3296,7 +3457,8 @@ class KhQuantFramework:
                 _field_specs = []
                 if order_type != "market":
                     _field_specs.extend(_MATCH_FIELD_OHLC)
-                    if self._match_config.get("price_limit", {}).get("enabled", True):
+                    # 分钟回测和复权回测的昨收取自本地日线（_adjusted_pre_close），行情里没有也不影响
+                    if self._match_config.get("price_limit", {}).get("enabled", True) and self._bar_pre_close_used():
                         _field_specs.append(_MATCH_FIELD_PRE_CLOSE)
                 if self._match_config.get("volume_limit", {}).get("enabled", False):
                     _field_specs.append(_MATCH_FIELD_VOLUME)
@@ -3518,8 +3680,9 @@ class KhQuantFramework:
                 confirm_cb = self.ui_settings.get('confirm_callback')
                 if confirm_cb:
                     if not confirm_cb("周期不匹配警告", message):
-                        logging.warning("用户取消运行：数据周期与触发类型不匹配")
+                        logging.warning("已按你的选择取消运行：数据周期与触发类型不匹配")
                         self.is_running = False
+                        self.cancelled_by_user = True
                         return
                     else:
                         logging.warning(f"警告：继续运行不匹配配置 - 数据周期:{data_name}, 触发类型:{trigger_name}")
@@ -3594,6 +3757,8 @@ class KhQuantFramework:
 
             # 检查数据周期和触发周期的一致性
             self._check_period_consistency()
+            if self.cancelled_by_user:
+                return  # 还没建结果目录、没读数据，直接结束
             
             # 初始化回测记录字典
             self.backtest_records = {
@@ -3715,6 +3880,7 @@ class KhQuantFramework:
                 for _dir_attempt in range(20):
                     try:
                         os.makedirs(backtest_dir, exist_ok=False)
+                        self._new_result_dir = backtest_dir
                         break
                     except FileExistsError:
                         self._log(f"回测目录已存在，换唯一后缀重试: {backtest_dir}", "WARNING")
@@ -4337,7 +4503,11 @@ class KhQuantFramework:
             _mark_phase("3.行情数据加载(全量载入内存)")
 
             if len(all_times) == 0:
-                raise RuntimeError("没有找到任何有效的时间点，无法进行回测")
+                _kind = {"1m": "1 分钟线", "5m": "5 分钟线", "1d": "日线", "tick": "tick "}.get(str(period), str(period))
+                raise RuntimeError(
+                    f"没有找到任何有效的时间点，无法进行回测：股票池在 {self.config.backtest_start}~"
+                    f"{self.config.backtest_end} 没有可用的 {_kind}数据，请先下载这段数据，或改用已有数据的区间"
+                )
 
             logging.info(f"共找到{len(all_times)}个时间点")
             logging.info(f"第一个时间点: {all_times[0]}")
@@ -5518,6 +5688,8 @@ class KhQuantFramework:
                     'init_capital': self.backtest_records['init_capital'],
                     'benchmark': self.config.config_dict["backtest"]["benchmark"],
                     'strategy_file': self.config.config_dict.get("strategy_file", ""),  # 从配置字典中获取策略文件路径
+                    # 配置里常写相对路径；历史还原要知道当时用的到底是哪个文件
+                    'strategy_path': os.path.abspath(self.strategy_file) if getattr(self, "strategy_file", "") else "",
                     'actual_start_time': datetime.datetime.fromtimestamp(self.start_time).strftime("%Y-%m-%d %H:%M:%S") if self.start_time else "",
                     'actual_end_time': datetime.datetime.fromtimestamp(saved_end_time).strftime("%Y-%m-%d %H:%M:%S"),
                     'total_runtime_seconds': saved_runtime,
@@ -5564,7 +5736,7 @@ class KhQuantFramework:
                 
         except Exception as e:
             # 只记一次（带完整堆栈进日志文件）；run() 和界面看到已记录的标记就不再重复
-            logging.error("回测运行异常: " + str(e), exc_info=True)
+            logging.error("回测运行异常: " + describe_strategy_error(e, getattr(self, "strategy_file", None)), exc_info=True)
             _mark_error_logged(e)
             raise  # 重新抛出异常
 

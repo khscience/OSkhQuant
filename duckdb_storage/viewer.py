@@ -10,6 +10,7 @@ import re
 import sys
 import json
 import logging
+import shutil
 import subprocess
 import tempfile
 import time
@@ -26,32 +27,47 @@ from PyQt5.QtWidgets import (
     QHeaderView, QAbstractItemView, QMenu, QAction, QToolBar,
     QFrame, QGridLayout, QSpinBox, QCheckBox, QDialog, QListWidget,
     QListWidgetItem, QDialogButtonBox, QRadioButton, QButtonGroup,
-    QDesktopWidget, QScrollArea
+    QDesktopWidget, QScrollArea, QProgressDialog
 )
-from PyQt5.QtCore import Qt, QDate, QSize, QAbstractTableModel, QModelIndex, QThread, pyqtSignal, QTimer, QMutex, QWaitCondition, QSettings
+from PyQt5.QtCore import QEventLoop, Qt, QDate, QSize, QAbstractTableModel, QModelIndex, QThread, pyqtSignal, QTimer, QMutex, QWaitCondition, QSettings
 from PyQt5.QtGui import QFont, QIcon, QColor, QPixmap, QPainter, QFontMetrics, QPalette
 from PyQt5 import sip
 from khPathUtils import get_stock_pool_path
-from khUiScale import get_ui_font_scale, get_preferred_ui_font_family, install_wheel_guard, disable_dialog_help_button, install_chinese_qt_translations
+from khUiScale import exact_chart, get_ui_font_scale, get_preferred_ui_font_family, install_wheel_guard, disable_dialog_help_button, install_chinese_qt_translations
 from security_type_utils import is_listed_fund_code, split_security_code
 from tushare_config import load_tushare_settings
+from khTz import cn_now  # 按北京时间判断今天和收盘
+from duckdb_storage.import_dialog_common import arrow_stylesheet
 from duckdb_storage.lock_retry import is_duckdb_lock_error, parse_duckdb_lock_error
 from duckdb_storage.lock_diagnostics import inspect_process_identity
 from duckdb_storage.lock_diagnostics_dialog import DatabaseOccupancyDialog
+import duckdb
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
-from matplotlib.patches import Rectangle
 import matplotlib.font_manager as fm
 
 # 设置matplotlib中文字体
-plt.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'Arial Unicode MS', 'DejaVu Sans']
+# 与回测结果、个股分析窗口同一份字体顺序：这是全局设置，不同的话先开哪个窗口，图表字体就跟谁走
+plt.rcParams['font.sans-serif'] = ['PingFang SC', 'Heiti SC', 'STHeiti', 'Arial Unicode MS', 'Microsoft YaHei', 'SimHei', 'DejaVu Sans']
 plt.rcParams['axes.unicode_minus'] = False  # 解决负号显示问题
 
 DOWNLOAD_LOG_MAX_BLOCKS = 100
 DOWNLOAD_UI_UPDATE_MIN_INTERVAL = 0.2
+
+
+def _has_stock_db_files(data_root: str) -> bool:
+    """数据目录的市场文件夹里有没有行情库文件；找到一个就返回。"""
+    for market in ('SH', 'SZ', 'BJ'):
+        try:
+            with os.scandir(os.path.join(data_root, market)) as entries:
+                if any(entry.name.endswith('.db') for entry in entries):
+                    return True
+        except OSError:
+            continue
+    return False
 
 
 def _qt_object_is_deleted(obj) -> bool:
@@ -342,14 +358,19 @@ class PandasModel(QAbstractTableModel):
 
 
 class DataLoadThread(QThread):
-    """数据加载线程"""
-    finished = pyqtSignal(object)  # 返回DataFrame
-    error = pyqtSignal(str)
+    """数据加载线程
+
+    结果带着查询序号 ``seq`` 发出，窗口据此丢掉已经过时的查询。不覆盖 QThread 自带的
+    ``finished``：线程真正结束之前丢掉引用，整个进程会被 Qt 终止。
+    """
+    loaded = pyqtSignal(int, object)  # (查询序号, DataFrame)
+    error = pyqtSignal(int, str)
     progress = pyqtSignal(int)
     
     def __init__(self, manager: DuckDBManager, stock_code: str, period: str,
-                 start_time: str = None, end_time: str = None):
+                 start_time: str = None, end_time: str = None, seq: int = 0):
         super().__init__()
+        self.seq = seq
         self.manager = manager
         self.stock_code = stock_code
         self.period = period
@@ -364,9 +385,134 @@ class DataLoadThread(QThread):
                 self.start_time, self.end_time
             )
             self.progress.emit(100)
-            self.finished.emit(df)
+            self.loaded.emit(self.seq, df)
         except Exception as e:
-            self.error.emit(str(e))
+            self.error.emit(self.seq, str(e))
+
+
+class _Cancelled(Exception):
+    """用户在等待框里点了取消。"""
+
+
+class _BusyThread(QThread):
+    progress = pyqtSignal(int)
+
+    def __init__(self, func):
+        super().__init__()
+        self.func = func
+        self.value = None
+        self.error = None
+
+    def run(self):
+        try:
+            self.value = self.func(self.progress.emit)
+        except BaseException as exc:
+            self.error = exc
+
+
+def run_busy(parent, title: str, text: str, func, on_cancel, busy: bool = False):
+    """在后台线程执行 ``func(报告百分比)``，界面不卡住；返回它的结果，出错时原样抛出。
+
+    0.3 秒内做完的不弹等待框。``on_cancel`` 负责让 func 尽快停下，之后抛出 ``_Cancelled``。
+    ``busy=True`` 用于算不出进度的任务。
+    """
+    thread = _BusyThread(func)
+    loop = QEventLoop()
+    thread.finished.connect(loop.quit)
+    thread.start()
+    cancelled = []
+    if not thread.wait(300):
+        dialog = QProgressDialog(text, "取消", 0, 0 if busy else 100, parent)
+        dialog.setWindowTitle(title)
+        dialog.setWindowModality(Qt.WindowModal)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.setMinimumDuration(0)
+        dialog.setMinimumWidth(360)
+        if not busy:
+            dialog.setValue(0)
+
+        def cancel():
+            cancelled.append(True)
+            on_cancel()
+            thread.wait()
+
+        dialog.canceled.connect(cancel)
+        thread.progress.connect(dialog.setValue)
+        dialog.show()
+        loop.exec_()
+        thread.progress.disconnect(dialog.setValue)
+        dialog.canceled.disconnect(cancel)
+        dialog.hide()
+        dialog.setParent(None)
+        dialog.deleteLater()
+    thread.wait()
+    if cancelled:
+        raise _Cancelled()
+    if thread.error is not None:
+        raise thread.error
+    return thread.value
+
+
+def _csv_select_sql(df: pd.DataFrame) -> Optional[str]:
+    """能交给 DuckDB 写出时返回查询语句，时间写法与 pandas 一致；有其他类型的列时返回 None。"""
+    types = pd.api.types
+    columns = []
+    for col in df.columns:
+        values, name = df[col], '"' + str(col).replace('"', '""') + '"'
+        if types.is_datetime64_dtype(values):
+            values = values.dropna()
+            micros = values.dt.microsecond
+            if (values == values.dt.normalize()).all():
+                style = '%Y-%m-%d'
+            elif not micros.any():
+                style = '%Y-%m-%d %H:%M:%S'
+            else:
+                style = '%Y-%m-%d %H:%M:%S.%f' if (micros % 1000).any() else '%Y-%m-%d %H:%M:%S.%g'
+            columns.append(f"strftime({name}::TIMESTAMP, '{style}') AS {name}")
+        elif types.is_bool_dtype(values) or not (
+            types.is_numeric_dtype(values) or types.infer_dtype(values, skipna=True) in ('string', 'empty')
+        ):
+            return None
+        else:
+            columns.append(name)
+    return f"SELECT {', '.join(columns)} FROM export_rows" if columns else None
+
+
+def write_csv(df: pd.DataFrame, file_path: str, report=None, should_stop=None, chunk: int = 200000):
+    """分批写 CSV，先写临时文件再改名：中途取消、磁盘写满或目标被占用时不会留下半个文件。
+
+    几十万行时 pandas 要写二十多秒并让界面一顿一顿，数值表改由 DuckDB 写（快五倍），内容相同。
+    """
+    part, piece = f"{file_path}.part", f"{file_path}.part1"
+    select_sql = _csv_select_sql(df)
+    conn = duckdb.connect() if select_sql else None
+    try:
+        with open(part, 'wb') as stream:
+            stream.write(b'\xef\xbb\xbf')  # Excel 靠它识别 UTF-8
+            for start in range(0, max(len(df), 1), chunk):
+                if should_stop is not None and should_stop():
+                    raise _Cancelled()
+                rows = df.iloc[start:start + chunk]
+                if conn is None:
+                    stream.write(rows.to_csv(index=False, header=start == 0, lineterminator='\n').encode('utf-8'))
+                else:
+                    conn.register('export_rows', rows)
+                    conn.execute(
+                        "COPY ({}) TO '{}' (HEADER {})".format(
+                            select_sql, piece.replace("'", "''"), start == 0)
+                    )
+                    with open(piece, 'rb') as source:
+                        shutil.copyfileobj(source, stream, 1 << 20)
+                if report is not None:
+                    report(min(99, int((start + chunk) * 100 / max(len(df), 1))))
+        os.replace(part, file_path)
+    finally:
+        if conn is not None:
+            conn.close()
+        for leftover in (part, piece):
+            if os.path.exists(leftover):
+                os.remove(leftover)
 
 
 class ScanThread(QThread):
@@ -490,6 +636,10 @@ class DuckDBViewer(QMainWindow):
         self._manager_read_only = bool(read_only)
         self.manager: Optional[DuckDBManager] = None
         self.current_stock = None
+        self.load_thread = None
+        self._pending_query = None  # 等当前查询结束后要跑的那个
+        self._query_seq = 0
+        self._query_result = None  # (股票, 周期, 完整查询结果)
         self.current_period = '1d'
         self.baostock_import_dialog = None  # 保存导入对话框引用
         self.tushare_import_dialog = None
@@ -809,16 +959,6 @@ class DuckDBViewer(QMainWindow):
                 padding: 5px;
                 font-size: 14px;
             }
-            QComboBox::drop-down {
-                border: none;
-            }
-            QComboBox::down-arrow {
-                image: none;
-                border-left: 5px solid transparent;
-                border-right: 5px solid transparent;
-                border-top: 5px solid #e8e8e8;
-                margin-right: 5px;
-            }
             QComboBox QAbstractItemView {
                 background-color: #404040;
                 color: #e8e8e8;
@@ -849,6 +989,10 @@ class DuckDBViewer(QMainWindow):
                 padding: 8px;
                 font-weight: bold;
                 font-size: 14px;
+            }
+            QTableCornerButton::section {
+                background-color: #404040;
+                border: none;
             }
             QGroupBox {
                 background-color: #333333;
@@ -936,6 +1080,10 @@ class DuckDBViewer(QMainWindow):
                 background-color: #555555;
                 border: none;
             }
+            QTableCornerButton::section {
+                background-color: #404040;
+                border: none;
+            }
             QTabWidget::pane {
                 border: 1px solid #404040;
                 background-color: #333333;
@@ -956,6 +1104,8 @@ class DuckDBViewer(QMainWindow):
             QTabBar::tab:hover {
                 background-color: #505050;
             }
+            QScrollBar::add-page, QScrollBar::sub-page { background: none; }
+            QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; border: none; background: none; }
             QScrollBar:vertical {
                 background-color: #333333;
                 width: 12px;
@@ -963,6 +1113,7 @@ class DuckDBViewer(QMainWindow):
             QScrollBar::handle:vertical {
                 background-color: #555555;
                 border-radius: 6px;
+                min-height: 28px;  /* 几千只股票时也抓得住 */
             }
             QScrollBar::handle:vertical:hover {
                 background-color: #666666;
@@ -974,6 +1125,7 @@ class DuckDBViewer(QMainWindow):
             QScrollBar::handle:horizontal {
                 background-color: #555555;
                 border-radius: 6px;
+                min-width: 28px;
             }
             QScrollBar::handle:horizontal:hover {
                 background-color: #666666;
@@ -1004,7 +1156,7 @@ class DuckDBViewer(QMainWindow):
                 border-radius: 3px;
                 font-size: 12px;
             }
-        """
+        """ + arrow_stylesheet()
         _ui_font = get_preferred_ui_font_family() or "Microsoft YaHei UI"
         if _ui_font != "Microsoft YaHei UI":
             self._base_style_raw = self._base_style_raw.replace('"Microsoft YaHei UI"', f'"{_ui_font}"')
@@ -1175,7 +1327,7 @@ class DuckDBViewer(QMainWindow):
         # 搜索框
         search_layout = QHBoxLayout()
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("搜索股票代码...")
+        self.search_edit.setPlaceholderText("搜索代码或名称")
         self.search_edit.textChanged.connect(self.filter_stock_list)
         search_layout.addWidget(self.search_edit)
         layout.addLayout(search_layout)
@@ -1311,6 +1463,7 @@ class DuckDBViewer(QMainWindow):
         self.data_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.data_table.setHorizontalHeader(WrapHeaderView(Qt.Horizontal, self.data_table))
         self.data_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.data_table.horizontalHeader().setResizeContentsPrecision(100)  # 默认量 1000 行，每次查询界面要卡近一秒
         table_layout.addWidget(self.data_table)
 
         # 数据信息
@@ -1358,6 +1511,7 @@ class DuckDBViewer(QMainWindow):
         self.sql_table.setAlternatingRowColors(True)
         self.sql_table.setHorizontalHeader(WrapHeaderView(Qt.Horizontal, self.sql_table))
         self.sql_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.sql_table.horizontalHeader().setResizeContentsPrecision(100)  # 默认量 1000 行，每次查询界面要卡近一秒
         layout.addWidget(self.sql_table, 1)
 
         # SQL结果信息
@@ -1417,6 +1571,7 @@ class DuckDBViewer(QMainWindow):
     def _close_current_manager(self, skip_checkpoint: bool = False):
         if not self.manager:
             return
+        DuckDBViewer._drop_queries(self)
         try:
             if skip_checkpoint and hasattr(self.manager, "close_all_no_checkpoint"):
                 self.manager.close_all_no_checkpoint()
@@ -1436,6 +1591,32 @@ class DuckDBViewer(QMainWindow):
         self.manager = DuckDBManager(data_root=path, read_only=read_only)
         self._manager_read_only = bool(read_only)
         return self.manager
+
+    def _reconnect_for_browsing(self, notify: bool = True) -> bool:
+        """保证能浏览行情。
+
+        导入、修复等任务开始前会放开本窗口的连接（避免文件占用）；没有接回来时，
+        以前再点股票不会有任何反应。
+        """
+        if self.manager:
+            return True
+        reason = ""
+        if not self.data_root or not os.path.isdir(self.data_root):
+            reason = "请先加载数据目录"
+        else:
+            blockers = self._local_database_release_blockers()
+            if blockers:
+                reason = "以下任务正在使用数据库，结束后才能查看行情数据：\n" + "\n".join(blockers)
+            else:
+                try:
+                    self._open_manager(self.data_root, read_only=True)
+                    return True
+                except Exception as exc:
+                    self.manager = None
+                    reason = f"暂时打不开数据目录，可能正被其他程序占用，请稍后重试。\n\n{exc}"
+        if notify:
+            QMessageBox.information(self, "提示", reason)
+        return False
 
     def _ensure_metadata_initialized(self, path: str) -> bool:
         """确保空数据目录也能进入数据管理模块。
@@ -1684,7 +1865,7 @@ class DuckDBViewer(QMainWindow):
         if DuckDBViewer._is_reindex_scan_running(self):
             self.statusBar.showMessage("元数据索引核验进行中，完成后会自动刷新股票列表")
             return
-        if not self.manager:
+        if not DuckDBViewer._reconnect_for_browsing(self, notify=False):
             return
 
         self.stock_tree.clear()
@@ -1723,6 +1904,7 @@ class DuckDBViewer(QMainWindow):
         # 填充树
         search_text = self.search_edit.text().strip().upper()
         total_count = 0
+        current_item = None
 
         for market_name, stock_list in market_groups.items():
             if market != None and market != market_name:
@@ -1747,8 +1929,6 @@ class DuckDBViewer(QMainWindow):
                 continue
 
             market_item = QTreeWidgetItem([f"{market_name} ({len(stock_list)}只)", ""])
-            market_item.setExpanded(True)
-
             for stock_code in sorted(stock_list):
                 # 获取股票名称
                 stock_name = get_stock_name_func(stock_code) if get_stock_name_func else ''
@@ -1758,13 +1938,30 @@ class DuckDBViewer(QMainWindow):
                 stock_item.setData(0, Qt.UserRole, stock_code)
                 market_item.addChild(stock_item)
                 total_count += 1
+                if stock_code == self.current_stock:
+                    current_item = stock_item
 
             self.stock_tree.addTopLevelItem(market_item)
+            market_item.setExpanded(bool(search_text))  # 搜索时直接列出结果；加进列表之后设置才有效
+
+        if current_item is not None:  # 刷新后仍选中正在看的那只
+            self.stock_tree.setCurrentItem(current_item)
+            self.stock_tree.scrollToItem(current_item)
 
         scope = "当前显示" if (market is not None or period is not None or search_text) else "可浏览"
         self.stats_label.setText(
             f"{scope}股票数: {total_count}（来自元数据索引；物理文件口径见“统计信息”）"
         )
+        if self.current_stock is None:
+            if total_count:
+                hint = "在左侧选择一只股票查看数据"
+            elif market is not None or period is not None or search_text:
+                hint = "没有符合筛选条件的证券"
+            elif _has_stock_db_files(self.manager.data_root):
+                hint = "目录里有行情库文件，但还没有索引。点工具栏“核验索引”后即可显示"
+            else:
+                hint = "目录里还没有行情数据，可用工具栏的数据导入获取"
+            self.data_info_label.setText(hint)
 
     def filter_stock_list(self):
         """筛选股票列表"""
@@ -1787,6 +1984,13 @@ class DuckDBViewer(QMainWindow):
             return
         stock_code = item.data(0, Qt.UserRole)
         if stock_code:
+            same_loading = (
+                stock_code == self.current_stock
+                and self.load_thread is not None and self.load_thread.isRunning()
+            )
+            if stock_code != self.current_stock:
+                self._query_seq += 1  # 上一只还没查完的结果作废
+                self._pending_query = None
             self.current_stock = stock_code
             # 尝试显示股票名称（形如: 110074.SH (某ETF)），若失败则回退显示代码
             try:
@@ -1795,6 +1999,28 @@ class DuckDBViewer(QMainWindow):
             except Exception:
                 display_text = stock_code
             self.stock_code_label.setText(display_text)
+
+            if not self._reconnect_for_browsing():
+                self._clear_query_result("暂时不能查看行情数据")
+                return
+
+            # 库文件被手动删除或移走后索引仍列着这只，以前点开只显示 0 条记录
+            try:
+                from duckdb_storage.config import resolve_stock_db_path
+                db_missing = not os.path.exists(resolve_stock_db_path(self.manager.data_root, stock_code))
+            except Exception:
+                db_missing = False
+            if db_missing:
+                item.setText(1, "库文件不存在")
+                self._clear_query_result(
+                    "这只证券的库文件已不在数据目录里（可能被移动或删除）。"
+                    "点工具栏“核验索引”可检查索引和库文件是否一致。"
+                )
+                self.statusBar.showMessage(f"{display_text}：库文件不存在")
+                return
+
+            if same_loading:  # 这只正在查询，同一个连接不能再拿来数行数
+                return
 
             # 延迟加载：选中时更新该股票的记录数
             try:
@@ -1828,7 +2054,13 @@ class DuckDBViewer(QMainWindow):
         """查询数据"""
         if self._reject_while_reindex_active("查询行情数据"):
             return
-        if not self.manager or not self.current_stock:
+        if not self.current_stock:
+            QMessageBox.information(self, "提示", "请先在左侧列表中选择一只股票")
+            return
+        if not self._reconnect_for_browsing():
+            return
+        if self.start_date.date() > self.end_date.date():
+            QMessageBox.warning(self, "提示", "开始日期不能晚于结束日期")
             return
 
         start = self.start_date.date().toString("yyyyMMdd")
@@ -1845,14 +2077,62 @@ class DuckDBViewer(QMainWindow):
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
 
-        # 使用线程加载数据
-        self.load_thread = DataLoadThread(
-            self.manager, self.current_stock, period, start, end
-        )
-        self.load_thread.finished.connect(self.on_data_loaded)
-        self.load_thread.error.connect(self.on_load_error)
-        self.load_thread.progress.connect(self.progress_bar.setValue)
-        self.load_thread.start()
+        self.data_info_label.setText(f"正在查询 {self.current_stock} {period} …")
+
+        self._query_seq += 1
+        request = (self.current_stock, period, start, end, self._query_seq)
+        if self.load_thread is not None and self.load_thread.isRunning():
+            # 同一时间只跑一个查询：还在跑的那个结束后再查这一个，连点几只时只查最后一只。
+            # 以前直接换成新线程，旧线程还在运行就被销毁，整个软件会当场退出。
+            self._pending_query = request
+        else:
+            self._start_query(request)
+
+    def _start_query(self, request):
+        stock_code, period, start, end, seq = request
+        thread = DataLoadThread(self.manager, stock_code, period, start, end, seq)
+        thread.loaded.connect(self._on_query_loaded)
+        thread.error.connect(self._on_query_error)
+        thread.progress.connect(self.progress_bar.setValue)
+        thread.finished.connect(self._on_query_thread_finished)
+        self.load_thread = thread
+        thread.start()
+
+    def _on_query_loaded(self, seq: int, df: pd.DataFrame):
+        if seq == self._query_seq:  # 之后又选了别的股票或周期时，旧结果不再显示
+            self.on_data_loaded(df)
+
+    def _on_query_error(self, seq: int, error: str):
+        if seq == self._query_seq:
+            self.on_load_error(error)
+
+    def _on_query_thread_finished(self):
+        if self.load_thread is not None and self.sender() is not self.load_thread:
+            return
+        if self.load_thread is not None:
+            self.load_thread.wait()  # finished 发出时线程还差最后一步才真正结束
+            self.load_thread = None
+        request, self._pending_query = self._pending_query, None
+        if request is not None and self.manager:
+            self._start_query(request)
+        else:
+            self.progress_bar.setVisible(False)
+            if self.data_info_label.text().startswith("正在查询"):  # 途中关闭了连接，结果已作废
+                self._clear_query_result("查询已中断，请点“查询”重新加载")
+
+    def _drop_queries(self) -> bool:
+        """作废所有查询，并等正在跑的那个结束；关闭连接、删除文件或关窗口之前调用。
+
+        返回当时有没有查询在跑。
+        """
+        self._query_seq = getattr(self, "_query_seq", 0) + 1
+        self._pending_query = None
+        thread = getattr(self, "load_thread", None)
+        if thread is None:
+            return False
+        thread.wait()
+        self.load_thread = None
+        return True
 
     def on_data_loaded(self, df: pd.DataFrame):
         """数据加载完成"""
@@ -1863,6 +2143,7 @@ class DuckDBViewer(QMainWindow):
         display_df = df.tail(limit) if len(df) > limit else df
 
         self.data_model.update_data(display_df)
+        self._query_result = (self.current_stock, self.period_combo.currentText(), df)  # 导出用完整结果
 
         # 更新信息
         info = f"共 {len(df)} 条记录"
@@ -1871,22 +2152,44 @@ class DuckDBViewer(QMainWindow):
 
         if len(df) > 0:
             info += f" | 时间范围: {df['time'].min()} ~ {df['time'].max()}"
+        else:
+            info = self._empty_result_hint()
 
         self.data_info_label.setText(info)
         self.statusBar.showMessage(f"查询完成: {len(df)} 条记录")
 
+    def _empty_result_hint(self) -> str:
+        """查到 0 条时说明是日期没选对，还是本地没有这个周期的数据。"""
+        period = self.period_combo.currentText()
+        try:
+            first, last = self.manager.get_kline_data_range(self.current_stock, period)
+        except Exception:
+            first = last = None
+        if first is None or last is None:
+            return f"本地没有 {period} 数据"
+        return f"所选日期内没有数据 | 本地 {period} 数据范围: {str(first)[:10]} ~ {str(last)[:10]}"
+
+    def _clear_query_result(self, info: str):
+        """清空行情表，避免新选的股票名下还摆着上一只的数据。"""
+        self._query_result = None
+        self.data_model.update_data(pd.DataFrame())
+        self.data_info_label.setText(info)
+
     def on_load_error(self, error: str):
         """数据加载错误"""
         self.progress_bar.setVisible(False)
-        QMessageBox.warning(self, "查询错误", error)
+        self._clear_query_result("查询失败")
         self.statusBar.showMessage(f"查询失败: {error}")
+        QMessageBox.warning(self, "查询错误", error)
 
     def check_data_integrity(self):
         """检查数据完整性"""
         if self._reject_while_reindex_active("检查数据完整性"):
             return
-        if not self.manager or not self.current_stock:
+        if not self.current_stock:
             QMessageBox.warning(self, "提示", "请先选择股票并查询数据")
+            return
+        if not self._reconnect_for_browsing():
             return
         
         start = self.start_date.date().toString("yyyyMMdd")
@@ -1908,8 +2211,10 @@ class DuckDBViewer(QMainWindow):
         """执行SQL查询"""
         if self._reject_while_reindex_active("执行 SQL 查询"):
             return
-        if not self.manager or not self.current_stock:
+        if not self.current_stock:
             QMessageBox.warning(self, "提示", "请先选择一只股票")
+            return
+        if not self._reconnect_for_browsing():
             return
 
         sql = self.sql_edit.toPlainText().strip()
@@ -1917,12 +2222,27 @@ class DuckDBViewer(QMainWindow):
             return
 
         try:
-            stock_db = self.manager.get_stock_db(self.current_stock)
-            df = stock_db.execute_sql(sql)
+            loading = self.load_thread
+            conn = self.manager.get_stock_db(self.current_stock).conn
+
+            def run(_report):
+                if loading is not None:
+                    loading.wait()  # 行情查询用的是同一个连接，等它结束
+                # 直接执行，让错误抛出来提示用户；StockDB.execute_sql 会吞掉错误返回空表，
+                # 界面上只看到「0 行, 0 列」，分不清是没数据还是 SQL 写错了
+                return conn.execute(sql).fetchdf()
+
+            df = run_busy(self, "SQL 查询", "正在执行 SQL…", run, lambda: conn.interrupt(), busy=True)
 
             self.sql_model.update_data(df)
             self.sql_info_label.setText(f"查询结果: {len(df)} 行, {len(df.columns)} 列")
 
+        except _Cancelled:
+            self.sql_model.update_data(pd.DataFrame())
+            self.sql_info_label.setText("已取消")
+        except AttributeError:  # 只有注释时 DuckDB 不返回结果
+            self.sql_model.update_data(pd.DataFrame())
+            self.sql_info_label.setText("没有可执行的 SQL 语句")
         except Exception as e:
             QMessageBox.warning(self, "SQL执行错误", str(e))
             self.sql_info_label.setText(f"错误: {e}")
@@ -1956,39 +2276,64 @@ class DuckDBViewer(QMainWindow):
         menu.exec_(self.stock_tree.mapToGlobal(pos))
 
     def export_stock_data(self, stock_code: str):
-        """导出单只股票数据"""
-        if not self.manager:
+        """右键导出：这只股票当前周期的全部数据，不受日期范围限制"""
+        if self._reject_while_reindex_active("导出数据") or not self._reconnect_for_browsing():
             return
 
         period = self.period_combo.currentText()
+        manager = self.manager
+        self._export_csv(
+            stock_code, period,
+            lambda: manager.get_kline_data(stock_code, period),
+        )
 
+    def export_to_csv(self):
+        """导出当前查询到的数据：日期范围内的全部记录，不受“显示条数”限制"""
+        result = self._query_result
+        if result is None or len(result[2]) == 0:
+            QMessageBox.warning(self, "提示", "没有数据可导出")
+            return
+        stock_code, period, df = result
+        self._export_csv(stock_code, period, lambda: df)
+
+    def _export_csv(self, stock_code: str, period: str, load):
         file_path, _ = QFileDialog.getSaveFileName(
             self, "导出CSV",
             f"{stock_code}_{period}.csv",
             "CSV文件 (*.csv)"
         )
-
-        if file_path:
-            df = self.manager.get_kline_data(stock_code, period)
-            df.to_csv(file_path, index=False, encoding='utf-8-sig')
-            QMessageBox.information(self, "导出成功", f"已导出 {len(df)} 条记录到:\n{file_path}")
-
-    def export_to_csv(self):
-        """导出当前显示的数据"""
-        if self.data_model._df is None or len(self.data_model._df) == 0:
-            QMessageBox.warning(self, "提示", "没有数据可导出")
+        if not file_path:
             return
 
-        file_path, _ = QFileDialog.getSaveFileName(
-            self, "导出CSV",
-            f"{self.current_stock}_{self.current_period}.csv",
-            "CSV文件 (*.csv)"
-        )
+        stop = []
 
-        if file_path:
-            self.data_model._df.to_csv(file_path, index=False, encoding='utf-8-sig')
-            QMessageBox.information(self, "导出成功",
-                                   f"已导出 {len(self.data_model._df)} 条记录到:\n{file_path}")
+        def run(report):
+            df = load()
+            if len(df):
+                write_csv(df, file_path, report, lambda: bool(stop))
+            return len(df)
+
+        try:
+            count = run_busy(
+                self, "导出CSV", f"正在导出 {stock_code} {period} …", run, lambda: stop.append(True)
+            )
+        except _Cancelled:
+            self.statusBar.showMessage("已取消导出")
+            return
+        except PermissionError:
+            QMessageBox.warning(
+                self, "导出失败",
+                f"无法写入这个文件：\n{file_path}\n\n"
+                "它可能正在 Excel 等程序里打开，或者所在文件夹不允许写入。请关闭后重试，或换个位置保存。",
+            )
+            return
+        except Exception as e:
+            QMessageBox.warning(self, "导出失败", f"{file_path}\n\n{e}")
+            return
+        if count == 0:
+            QMessageBox.information(self, "没有数据", f"{stock_code} 没有 {period} 数据，未生成文件。")
+            return
+        QMessageBox.information(self, "导出成功", f"已导出 {count} 条记录到:\n{file_path}")
 
     def delete_stock_data(self, stock_code: str):
         """删除股票数据"""
@@ -2000,6 +2345,7 @@ class DuckDBViewer(QMainWindow):
         )
 
         if reply == QMessageBox.Yes:
+            interrupted = DuckDBViewer._drop_queries(self)
             try:
                 manager = self._request_writable_manager(f"删除 {stock_code} 数据")
                 if manager is None:
@@ -2022,6 +2368,10 @@ class DuckDBViewer(QMainWindow):
 
                 # 从树形列表中移除该项
                 self._remove_stock_from_tree(stock_code)
+                if stock_code == getattr(self, "current_stock", None):
+                    self.current_stock = None
+                    self.stock_code_label.setText("-")
+                    self._clear_query_result(f"{stock_code} 的数据已删除")
 
                 QMessageBox.information(self, "删除成功", f"已删除 {stock_code} 的数据")
 
@@ -2036,6 +2386,8 @@ class DuckDBViewer(QMainWindow):
                     self._ensure_read_only_manager()
                 except Exception as restore_error:
                     logging.warning(f"删除操作后恢复只读连接失败: {restore_error}")
+                if interrupted and self.current_stock:  # 删的是别的股票时，正在看的这只重新查
+                    self.query_data()
 
     def _remove_stock_from_tree(self, stock_code: str):
         """从树形列表中移除股票项
@@ -2071,8 +2423,7 @@ class DuckDBViewer(QMainWindow):
         if self.scan_thread is not None and self.scan_thread.isRunning():
             QMessageBox.information(self, "索引核验", "索引核验正在进行，请稍候。")
             return
-        if not self.manager:
-            QMessageBox.warning(self, "提示", "请先加载数据目录")
+        if not DuckDBViewer._reconnect_for_browsing(self):
             return
         blockers = self._local_database_release_blockers()
         if blockers:
@@ -2824,6 +3175,7 @@ class DuckDBViewer(QMainWindow):
             event.ignore()
             return
 
+        self._drop_queries()
         if self.manager:
             self.manager.close_all()
         event.accept()
@@ -3258,7 +3610,7 @@ class BaoStockImportThread(QThread):
             pass
 
         benchmark_code = '000300.SH'
-        end_date = datetime.now()
+        end_date = cn_now()
         start_date = end_date - timedelta(days=365 * 20)
         start_text = start_date.strftime("%Y-%m-%d")
         end_text = end_date.strftime("%Y-%m-%d")
@@ -4253,7 +4605,7 @@ class BaoStockIndicatorImportThread(QThread):
             start_date=self.start_date,
             end_date=self.end_date,
         )
-        now = datetime.now()
+        now = cn_now()
         today8 = now.strftime('%Y%m%d')
         local_dates = []
         for raw_date in sorted(coverage):
@@ -5877,7 +6229,7 @@ class DataIntegrityDialog(QDialog):
         self.period = period
         self.start_date = start_date
         self.end_date = end_date
-        self.rect_info = {}  # 存储方块信息，用于鼠标悬停
+        self._cells = None  # (每行几格, 交易日, 每天的状态)，鼠标悬停时用
 
         self.setWindowTitle(f"数据完整性检查 - {stock_code} ({period})")
         self.setMinimumSize(800, 600)
@@ -6021,9 +6373,12 @@ class DataIntegrityDialog(QDialog):
         # Matplotlib图表 - 暗色背景
         self.figure = Figure(figsize=(11, 7))
         self.figure.patch.set_facecolor('#333333')
-        self.canvas = FigureCanvas(self.figure)
+        self.canvas = exact_chart(FigureCanvas(self.figure))
         self.canvas.setStyleSheet("background-color: #333333; border: 1px solid #404040; border-radius: 5px;")
-        layout.addWidget(self.canvas)
+        layout.addWidget(self.canvas, 1)
+        from stock_analysis_window import HoverLayer
+        self._hover = HoverLayer(self.canvas)
+        self.canvas.mpl_connect("motion_notify_event", self.on_hover)
         
         # 统计信息 - 使用暗色主题样式
         stats_frame = QFrame()
@@ -6072,113 +6427,32 @@ class DataIntegrityDialog(QDialog):
     def check_integrity(self):
         """检查数据完整性"""
         try:
-            # 获取交易日列表
             if khQTTools is None:
-                QMessageBox.warning(self, "错误", "无法导入khQTTools模块")
+                self.stats_label.setText("没有检查：无法导入 khQTTools 模块")
                 return
 
             # 使用 _get_trade_days_list 方法（接收datetime对象）
             # 支持两种日期格式: YYYYMMDD 或 YYYY-MM-DD
-            try:
-                start_dt = datetime.strptime(self.start_date, '%Y%m%d')
-            except ValueError:
-                start_dt = datetime.strptime(self.start_date, '%Y-%m-%d')
-
-            try:
-                end_dt = datetime.strptime(self.end_date, '%Y%m%d')
-            except ValueError:
-                end_dt = datetime.strptime(self.end_date, '%Y-%m-%d')
-
-            trade_days_dt = khQTTools._get_trade_days_list(start_dt, end_dt)
-
-            # 转换为字符串列表
-            trade_days = [dt.strftime('%Y-%m-%d') for dt in trade_days_dt]
-            
+            start_dt, end_dt = (datetime.strptime(day.replace('-', ''), '%Y%m%d') for day in (self.start_date, self.end_date))
+            trade_days = [dt.strftime('%Y-%m-%d') for dt in khQTTools._get_trade_days_list(start_dt, end_dt)]
             if not trade_days:
-                QMessageBox.warning(self, "错误", "无法获取交易日列表")
+                self.stats_label.setText("这段时间里没有交易日")
                 return
-            
-            # 获取实际数据
-            df = self.manager.get_kline_data(
-                self.stock_code, self.period,
-                self.start_date, self.end_date
-            )
-            
+
+            df = self.manager.get_kline_data(self.stock_code, self.period, self.start_date, self.end_date)
             if df.empty:
-                QMessageBox.warning(self, "提示", "该时间段内无数据")
+                self.stats_label.setText(f"这段时间里没有 {self.period} 数据")
                 return
-            
-            # 转换时间列为日期
-            if 'time' in df.columns:
-                df['date'] = pd.to_datetime(df['time']).dt.date
-            else:
-                QMessageBox.warning(self, "错误", "数据中缺少time列")
-                return
-            
-            # 根据周期判断每个交易日的数据完整性
-            integrity_status = {}
-            
-            if self.period == '1d':
-                # 日线数据：每个交易日应该有1条数据
-                for trade_day_str in trade_days:
-                    trade_day = datetime.strptime(trade_day_str, '%Y-%m-%d').date()
-                    day_data = df[df['date'] == trade_day]
-                    
-                    if len(day_data) == 0:
-                        integrity_status[trade_day_str] = 'none'  # 无数据
-                    elif len(day_data) >= 1:
-                        integrity_status[trade_day_str] = 'complete'  # 完整数据
-                    else:
-                        integrity_status[trade_day_str] = 'partial'  # 部分数据
-            
-            elif self.period in ['1m', '5m']:
-                # 分钟数据：需要判断是否有足够的K线
-                # 正常交易日应该有240条1分钟数据（4小时 * 60分钟）
-                # 或者48条5分钟数据（4小时 * 12个5分钟）
-                expected_count = 240 if self.period == '1m' else 48
-                
-                for trade_day_str in trade_days:
-                    trade_day = datetime.strptime(trade_day_str, '%Y-%m-%d').date()
-                    day_data = df[df['date'] == trade_day]
-                    
-                    if len(day_data) == 0:
-                        integrity_status[trade_day_str] = 'none'
-                    elif len(day_data) >= expected_count * 0.95:  # 95%以上认为完整
-                        integrity_status[trade_day_str] = 'complete'
-                    else:
-                        integrity_status[trade_day_str] = 'partial'
-            
-            elif self.period == 'tick':
-                # Tick数据：需要判断是否有足够的数据
-                # 正常交易日应该有4700条以上的tick数据
-                expected_count = 4700
-                # 以95%作为完整标准
-                complete_threshold = int(expected_count * 0.95)  # 4465条
-                
-                for trade_day_str in trade_days:
-                    trade_day = datetime.strptime(trade_day_str, '%Y-%m-%d').date()
-                    day_data = df[df['date'] == trade_day]
-                    
-                    if len(day_data) == 0:
-                        integrity_status[trade_day_str] = 'none'
-                    elif len(day_data) >= complete_threshold:  # 达到4700的95%（4465条）认为完整
-                        integrity_status[trade_day_str] = 'complete'
-                    else:
-                        integrity_status[trade_day_str] = 'partial'
-            
-            else:
-                # 其他周期：简单判断有数据即可
-                for trade_day_str in trade_days:
-                    trade_day = datetime.strptime(trade_day_str, '%Y-%m-%d').date()
-                    day_data = df[df['date'] == trade_day]
-                    
-                    if len(day_data) == 0:
-                        integrity_status[trade_day_str] = 'none'
-                    elif len(day_data) > 0:
-                        integrity_status[trade_day_str] = 'complete'
-                    else:
-                        integrity_status[trade_day_str] = 'partial'
-            
+
+            # 每天有多少条：一次分组数完。以前每个交易日都把全部数据筛一遍，一年 1 分钟线会卡住界面 7 秒
+            counts = pd.to_datetime(df['time']).dt.strftime('%Y-%m-%d').value_counts()
+            # 达到正常条数的 95% 算完整：1 分钟线每天 240 条、5 分钟线 48 条、Tick 约 4700 条；其他周期有就算
+            enough = {'1m': 228, '5m': 45.6, 'tick': 4465}.get(self.period, 1)
+            integrity_status = {
+                day: 'none' if not counts.get(day, 0) else 'complete' if counts[day] >= enough else 'partial'
+                for day in trade_days
+            }
+
             # 绘制方块矩阵图
             self.plot_integrity_matrix(trade_days, integrity_status)
             
@@ -6205,145 +6479,63 @@ class DataIntegrityDialog(QDialog):
             import traceback
             traceback.print_exc()
     
+    STATUS_STYLE = {'complete': ('完整数据', '#4CAF50'), 'partial': ('部分数据', '#FF9800'), 'none': ('无数据', '#5a5a5a')}
+
     def plot_integrity_matrix(self, trade_days: List[str], integrity_status: Dict[str, str]):
-        """绘制数据完整性方块矩阵图"""
+        """每个交易日一格，从左上角起按日期排；整片一次画出，十几年的日线也不卡"""
+        from matplotlib.colors import ListedColormap
+        from stock_analysis_window import hover_box
+
         self.figure.clear()
-        ax = self.figure.add_subplot(111)
-
-        # 颜色映射 - 暗色主题
-        color_map = {
-            'complete': '#4CAF50',  # 柔和的绿色
-            'partial': '#FF9800',   # 柔和的橙色
-            'none': '#5a5a5a'       # 暗灰色（适合暗色主题）
-        }
-        
-        # 计算矩阵大小（尽量接近正方形）
-        total_days = len(trade_days)
-        cols = int(np.ceil(np.sqrt(total_days)))
-        rows = int(np.ceil(total_days / cols))
-        
-        # 存储每个方块的位置和对应的日期信息
-        self.rect_info = {}  # {(row, col): {'date': date_str, 'status': status}}
-        
-        # 绘制彩色方块
-        for row in range(rows):
-            for col in range(cols):
-                idx = row * cols + col
-                if idx < len(trade_days):
-                    trade_day = trade_days[idx]
-                    status = integrity_status.get(trade_day, 'none')
-                    color = color_map.get(status, '#FFFFFF')
-                    
-                    # 根据状态设置边框颜色
-                    edge_color = {
-                        'complete': '#2E7D32',  # 深绿色边框
-                        'partial': '#F57C00',   # 深橙色边框
-                        'none': '#BDBDBD'       # 灰色边框
-                    }.get(status, '#CCCCCC')
-                    
-                    rect = Rectangle((col - 0.5, row - 0.5), 1, 1,
-                                    facecolor=color,
-                                    edgecolor=edge_color, 
-                                    linewidth=1.2,
-                                    alpha=0.9)
-                    ax.add_patch(rect)
-                    
-                    # 存储方块信息
-                    self.rect_info[(row, col)] = {
-                        'date': trade_day,
-                        'status': status
-                    }
-        
+        ax = self.figure.add_axes([0.11, 0.03, 0.87, 0.80])
+        cols = int(np.ceil(np.sqrt(len(trade_days) * 3)))  # 画布宽约是高的三倍，这样格子接近正方形
+        rows = int(np.ceil(len(trade_days) / cols))
+        names = list(self.STATUS_STYLE)
+        cells = np.full(rows * cols, np.nan)
+        cells[:len(trade_days)] = [names.index(integrity_status.get(day, 'none')) for day in trade_days]
+        ax.pcolormesh(
+            np.arange(cols + 1) - 0.5, np.arange(rows + 1) - 0.5,
+            np.ma.masked_invalid(cells.reshape(rows, cols)),
+            cmap=ListedColormap([color for _text, color in self.STATUS_STYLE.values()]), vmin=-0.5, vmax=2.5,
+            edgecolors='#333333', linewidth=1.2 if rows <= 25 else 0.4,
+        )
         ax.set_xlim(-0.5, cols - 0.5)
-        ax.set_ylim(-0.5, rows - 0.5)
+        ax.set_ylim(rows - 0.5, -0.5)  # 第一个交易日在左上角
         ax.set_xticks([])
-        ax.set_yticks([])
-
-        # 设置标题样式 - 暗色主题
-        ax.set_title(f"股票数据完整性 ({self.stock_code} - {self.period})",
-                    fontsize=14, fontweight='bold', pad=15, color='#e8e8e8')
-
-        # 设置背景色 - 暗色主题
+        marked = range(0, rows, max(1, int(np.ceil(rows / 8))))
+        ax.set_yticks(list(marked))
+        ax.set_yticklabels([trade_days[row * cols] for row in marked])  # 这一行第一格的日期
+        ax.tick_params(colors='#a0a0a0', labelsize=9, length=0)
         ax.set_facecolor('#333333')
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+        ax.set_title(f"股票数据完整性 ({self.stock_code} - {self.period})",
+                    fontsize=14, fontweight='bold', pad=12, color='#e8e8e8')
 
-        # 反转Y轴，使第一个交易日显示在左上角（从下往上排列）
-        ax.invert_yaxis()
-
-        # 添加鼠标悬停提示 - 暗色主题样式
-        self.annot = ax.annotate("", xy=(0,0), xytext=(20,20), textcoords="offset points",
-                                bbox=dict(boxstyle="round,pad=0.8",
-                                         facecolor='#3c3c3c',
-                                         edgecolor='#0078d4',
-                                         linewidth=2,
-                                         alpha=0.95),
-                                arrowprops=dict(arrowstyle="->",
-                                               connectionstyle="arc3,rad=0.3",
-                                               color='#0078d4',
-                                               lw=2))
-        self.annot.set_visible(False)
-        
-        # 连接鼠标移动事件
-        self.canvas.mpl_connect("motion_notify_event", self.on_hover)
-        
+        self._cells = (cols, trade_days, integrity_status)
+        self._hover_box, = self._hover.reset(hover_box(ax, 10))
         self.canvas.draw()
-    
+
+    def _hover_text(self, x: float, y: float) -> Optional[str]:
+        """图上这个位置是哪一天、有没有数据；空白处返回 None"""
+        cols, days, status = self._cells
+        index = int(np.floor(y + 0.5)) * cols + int(np.floor(x + 0.5))
+        if not 0 <= index < len(days):
+            return None
+        day = days[index]
+        weekday = '一二三四五六日'[datetime.strptime(day, '%Y-%m-%d').weekday()]
+        return f"{day} (周{weekday})\n{self.STATUS_STYLE[status.get(day, 'none')][0]}"
+
     def on_hover(self, event):
         """鼠标悬停事件处理"""
-        if event.inaxes is None or event.inaxes != self.figure.axes[0]:
-            self.annot.set_visible(False)
-            self.canvas.draw_idle()
+        if self._cells is None:
             return
-        
-        if event.xdata is None or event.ydata is None:
-            return
-        
-        # 获取鼠标位置对应的行列
-        # 由于使用了invert_yaxis()，Y轴已反转
-        # 绘制时row从0到rows-1，Y坐标从rows-0.5到-0.5（反转后）
-        # 所以需要从反转后的坐标计算row
-        col = int(round(event.xdata + 0.5))
-        # 计算row：由于Y轴反转，需要从顶部计算
-        # 反转后Y坐标范围：顶部是rows-0.5，底部是-0.5
-        # row = rows - 1 - int(round(event.ydata + 0.5))
-        # 更简单的方法：直接使用反转后的坐标
-        row = int(round(event.ydata + 0.5))
-        
-        # 检查是否有对应的方块
-        if (row, col) in self.rect_info:
-            info = self.rect_info[(row, col)]
-            date_str = info['date']
-            status = info['status']
-            
-            # 状态中文描述和颜色
-            status_info = {
-                'complete': ('完整数据', '#4CAF50'),
-                'partial': ('部分数据', '#FF9800'),
-                'none': ('无数据', '#757575')
-            }.get(status, ('未知', '#757575'))
-            
-            status_text, status_color = status_info
-            
-            # 格式化日期显示（添加星期）
-            try:
-                date_obj = datetime.strptime(date_str, '%Y-%m-%d')
-                weekday = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'][date_obj.weekday()]
-                date_display = f"{date_str} ({weekday})"
-            except:
-                date_display = date_str
-            
-            # 显示提示信息 - 使用更美观的格式
-            self.annot.xy = (event.xdata, event.ydata)
-            
-            # 使用纯文本格式（matplotlib不支持HTML）
-            text = f"📅 日期: {date_display}\n📊 状态: {status_text}"
-            self.annot.set_text(text)
-            self.annot.set_fontsize(10)
-            self.annot.set_fontfamily('Microsoft YaHei')
-            self.annot.set_visible(True)
-        else:
-            self.annot.set_visible(False)
+        from stock_analysis_window import place_hover_box
 
-        self.canvas.draw_idle()
+        text = None
+        if event.inaxes is not None and event.xdata is not None:
+            text = self._hover_text(event.xdata, event.ydata)
+        self._hover.show(text, lambda: place_hover_box(self._hover_box, event.xdata, event.ydata, text))
 
 
 # ============================================================

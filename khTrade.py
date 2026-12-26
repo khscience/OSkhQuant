@@ -75,6 +75,10 @@ def calc_price_limits(pre_close: float, limit_rate: float, decimals: int = 2) ->
 CHINEXT_20PCT_START = "20200824"
 
 
+def _date8(trade_date) -> str:
+    return str(trade_date or "").replace("-", "").replace("/", "")[:8]
+
+
 def limit_rate_for(code: str, market_data=None, trade_date=None) -> float:
     """按板块（及成交日期）给出涨跌幅；即时撮合与挂单撮合共用。
 
@@ -156,6 +160,8 @@ class KhTradeManager:
         self.config = config
         self.callback = callback  # 保存回调对象
         self.nonpositive_price_reject_count = 0  # 非正价拒单计数
+        # 由框架注入：给出分钟回测、复权回测算涨跌停用的昨收价（见 resolve_pre_close）
+        self.pre_close_resolver = None
         self.orders = {}  # 订单管理
         self.assets = {}  # 资产管理
         self.trades = {}  # 成交管理
@@ -307,15 +313,38 @@ class KhTradeManager:
         # 规则收敛到 limit_rate_for，创业板按成交日期区分 10%/20%
         return limit_rate_for(code, market_data, getattr(self, "current_backtest_date", None))
 
+    def resolve_pre_close(self, code: str, market_data) -> float:
+        """涨跌停计算用的昨收价，0 表示取不到（跳过涨跌停校验）。
+
+        框架注入的 pre_close_resolver 给出分钟回测、复权回测的昨收：上一交易日的日线收盘价，
+        和本次回测同一种复权方式。它返回 None 表示用行情自带的昨收（不复权日线、逐笔），返回 0 表示取不到日线。
+
+        2026-12-09：库里的 preClose 是不复权价，复权回测时与复权 OHLC 口径不一致
+        （前复权回测 000858.SZ 2024-03-07 卖 124.63，按不复权昨收 139.06 算跌停 125.15 被误拒，
+        复权昨收 126.07 对应跌停 113.46），所以改取日线。
+        2026-12-26：行情没有昨收时也照样取日线。以前行情没有昨收就不校验，而 BaoStock、Tushare、
+        通达信等来源下载的分钟线都没有昨收，一字涨停也能买进、一字跌停也能卖出。
+        """
+        resolver = getattr(self, "pre_close_resolver", None)
+        if callable(resolver):
+            try:
+                pre_close = resolver(code, market_data)
+            except Exception as exc:  # 取日线昨收失败时宁可不校验，也不按错误的口径误拒
+                logging.debug(f"{code} 取日线昨收失败: {exc}")
+                return 0.0
+            if pre_close is not None:
+                return _finite_positive(pre_close)
+        return get_pre_close(market_data)
+
     def get_price_limits(self, code: str, market_data: dict):
         """计算当根适用的 (涨停价, 跌停价)。
 
-        缺少昨收价（K线 preClose / tick lastClose）返回 None；当根最高/最低价
+        取不到昨收价（来源见 resolve_pre_close）返回 None；当根最高/最低价
         越出该区间（昨收价与行情口径不一致）时打一次性警告并返回 None。
         """
         if not market_data:
             return None
-        pre_close = get_pre_close(market_data)
+        pre_close = self.resolve_pre_close(code, market_data)
         if pre_close <= 0:
             return None
         limit_up, limit_down = calc_price_limits(

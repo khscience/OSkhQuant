@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import re
 import sys
+import time
+import traceback
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -82,12 +84,27 @@ def _load(request):
     return tqcenter.tq, env, diagnostics, callable(original)
 
 
+def _connect(tq, tries=4):
+    """连接客户端。客户端正忙着给别的任务算数据时（财报一批要 5～8 秒），新连接 5 秒没有应答就报
+    “timeout or deferred”，过一会儿再连就行（2026-12-25 实测：不重试时约 40 次里失败 1 次）。"""
+    for left in reversed(range(tries)):
+        try:
+            tq.initialize(str(Path(__file__).resolve()))
+            return
+        except RuntimeError as exc:
+            if "timeout" not in str(exc).lower():
+                raise
+            if not left:
+                raise TdxError("TDX_CLIENT_BUSY", str(exc)) from exc
+            time.sleep(1)
+
+
 def execute(request):
     """一次性模式：本进程只服务一个请求（保留给单测与兼容）。"""
     _validate_request(request)
     tq, env, diagnostics, observed = _load(request)
     try:
-        tq.initialize(str(Path(__file__).resolve()))
+        _connect(tq)
         return _query(tq, env, diagnostics, observed, request)
     finally:
         tq.close()
@@ -211,7 +228,7 @@ class _Session:
     def _ensure(self, request):
         if self.tq is None:
             self.tq, self.env, self.diagnostics, self.observed = _load(request)
-            self.tq.initialize(str(Path(__file__).resolve()))
+            _connect(self.tq)
             self.stamp = _file_stamp(self.env)
         else:
             if request["client_path"] != self.env["client_path"]:
@@ -251,15 +268,38 @@ def _respond(request_path, run):
     return request["request_id"], response["ok"]
 
 
-def serve():
+def _use_utf8_pipes():
+    """标准输入输出统一成 UTF-8，和父进程一致。
+
+    打包版不认 PYTHONIOENCODING，默认按系统编码（GBK）读管道；数据目录带中文时请求路径会变成乱码，
+    取数进程一启动就因找不到文件退出。
+    """
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):  # 没有接管道，或被测试换掉
+            pass
+
+
+def serve(new_session=None):
     """常驻模式：stdin 每行一个 request.json 路径（或 exit），完成后在 stdout 输出一行完成标记。
 
     SDK 自己的打印改到 stderr（父进程写入日志文件），stdout 只留协议行；父进程只认带前缀的行。
     任何请求失败后本进程退出，由父进程按需重启，避免带着异常状态继续服务。
+    意外出错写进日志并返回 1，不外抛：打包版外抛会弹出 “Unhandled exception” 窗口，不点掉任务就一直卡着。
     """
+    _use_utf8_pipes()
     protocol = sys.stdout
     sys.stdout = sys.stderr
-    session = _Session()
+    session = (new_session or _Session)()
+    try:
+        return _serve_requests(session, protocol)
+    except Exception:
+        traceback.print_exc()
+        return 1
+
+
+def _serve_requests(session, protocol):
     try:
         for line in sys.stdin:
             line = line.strip()

@@ -16,6 +16,7 @@ import math
 from typing import Iterable, Mapping, Optional, Sequence, Tuple
 
 from .time_utils import coerce_market_time
+from khTz import cn_now  # 按北京时间判断今天和收盘（2026-12-25）
 
 
 # XtData/QMT tick 行数会随证券、交易日和行情源版本变化，不能像分钟线
@@ -413,7 +414,7 @@ def tick_retained_trade_dates(
             raise ValueError("tick 保留天数不能为负数")
     else:
         age = None
-    current = now or datetime.now()
+    current = now or cn_now()
     # ``datetime.date`` 本身没有 ``.date()`` 方法；测试/调用方常直接注入
     # date 对象。两种类型都要尊重注入值，不能悄悄退回系统当天。
     if isinstance(current, datetime):
@@ -421,7 +422,7 @@ def tick_retained_trade_dates(
     elif isinstance(current, datetime_date):
         today = current
     else:  # pragma: no cover - 仅防御不规范的第三方 now 对象
-        today = datetime.now().date()
+        today = cn_now().date()
     cutoff = (today - timedelta(days=age)) if age is not None else None
     retained = []
     ignored = []
@@ -471,13 +472,13 @@ def validate_tick_frame_retention(
         setattr(error, "code", "DATA_QUALITY")
         raise error
 
-    current = now or datetime.now()
+    current = now or cn_now()
     if isinstance(current, datetime):
         today = current.date()
     elif isinstance(current, datetime_date):
         today = current
     else:  # pragma: no cover - 防御不规范的第三方时钟对象
-        today = datetime.now().date()
+        today = cn_now().date()
 
     dates = parsed.dt.date
     if bool((dates > today).any()):
@@ -563,7 +564,7 @@ def expected_trade_dates(
         if not trade_days:
             trade_days = get_trade_days_set_checked(start8, end8)
 
-    current = now or datetime.now()
+    current = now or cn_now()
     today8 = current.strftime("%Y%m%d")
     expected = []
     ignored_open = []
@@ -950,7 +951,7 @@ def build_incremental_plan(
     if start8 > end8:
         raise ValueError(f"开始日期 {start8} 晚于结束日期 {end8}")
 
-    current = now or datetime.now()
+    current = now or cn_now()
     expected_all, ignored_open = expected_trade_dates(
         start8,
         end8,
