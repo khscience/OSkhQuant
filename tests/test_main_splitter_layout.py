@@ -176,22 +176,12 @@ def test_main_window_builds_splitter_and_saves_it_on_close():
     assert "self.main_splitter.saveState()" in sources["closeEvent"]
 
 
-def _default_of(filename, class_name, method_name, arg):
-    tree = ast.parse((ROOT / filename).read_text(encoding="utf-8"))
-    cls = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == class_name)
-    fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == method_name)
-    args = fn.args.args
-    defaults = dict(zip([a.arg for a in args[len(args) - len(fn.args.defaults):]], fn.args.defaults))
-    return ast.literal_eval(defaults[arg])
-
-
-def test_baostock_defaults_to_one_download_process():
-    assert _default_of("duckdb_storage/viewer.py", "BaoStockImportThread", "__init__", "num_workers") == 1
-    assert _default_of("duckdb_storage/baostock_import_worker.py", "MultiProcessBaoStockImporter",
-                       "__init__", "num_workers") == 1
+def test_baostock_has_no_parallel_download():
+    from duckdb_storage.baostock_import_worker import MultiProcessBaoStockImporter
+    assert MultiProcessBaoStockImporter().num_workers == 1
     viewer = (ROOT / "duckdb_storage" / "viewer.py").read_text(encoding="utf-8")
-    assert "self.baostock_workers_spin.setValue(1)" in viewer
-    assert "self.baostock_workers_spin.setRange(1, 4)" in viewer
+    # 官方不支持并发访问，不再提供进程数选项
+    assert "baostock_workers_spin" not in viewer
 
 
 def test_trigger_descriptions_wrap_when_middle_panel_is_narrow():

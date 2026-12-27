@@ -22,6 +22,7 @@ from performance_config import DEFAULT_PERFORMANCE_CONFIG
 from performance_config import PERFORMANCE_PRESETS, normalize_performance_preset, performance_preset_settings
 from qt_settings_bridge import KhQtSettings
 from tushare_config import normalize_tushare_api_url
+from duckdb_storage.baostock_guard import acquire_session, release_session
 
 # 导入正确的版本信息获取函数
 try:
@@ -1938,6 +1939,10 @@ class SettingsDialog(QDialog):
     def update_stock_list(self):
         """更新股票列表"""
         update_stock_list_btn = self.findChild(QPushButton, "update_stock_list_btn")
+        busy = acquire_session("股票列表更新")
+        if busy:
+            QMessageBox.information(self, "提示", busy)
+            return
         try:
             # 禁用按钮
             if update_stock_list_btn:
@@ -1967,6 +1972,7 @@ class SettingsDialog(QDialog):
             self.update_manager = update_manager
 
         except Exception as e:
+            release_session("股票列表更新")
             # 恢复按钮
             if update_stock_list_btn:
                 update_stock_list_btn.setEnabled(True)
@@ -1982,6 +1988,7 @@ class SettingsDialog(QDialog):
 
     def handle_update_finished(self, success, message):
         """处理更新完成"""
+        release_session("股票列表更新")
         if hasattr(self, 'progress_dialog'):
             self.progress_dialog.close()
         

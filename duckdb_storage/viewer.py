@@ -42,6 +42,9 @@ from duckdb_storage.lock_retry import is_duckdb_lock_error, parse_duckdb_lock_er
 from duckdb_storage.lock_diagnostics import inspect_process_identity
 from duckdb_storage.lock_diagnostics_dialog import DatabaseOccupancyDialog
 from duckdb_storage.tdx_common import is_index
+from duckdb_storage.baostock_guard import (
+    BLACKLIST_MESSAGE, acquire_session, is_blacklist_error, release_session,
+)
 import duckdb
 import pandas as pd
 import numpy as np
@@ -3343,7 +3346,6 @@ class BaoStockImportThread(QThread):
         stocks: List[str],
         periods_config: Dict[str, dict],
         request_tracker=None,
-        num_workers: int = 1,
         timeout_per_task: float = 120.0,
         force_overwrite: bool = False,
         include_front_adjusted: bool = True,
@@ -3360,7 +3362,7 @@ class BaoStockImportThread(QThread):
         self._pending_apply_all = False
         self._default_resolution = None
         self.request_tracker = request_tracker
-        self.num_workers = max(1, int(num_workers))
+        self.num_workers = 1  # BaoStock 不支持并发访问，多开连接会被封 IP
         self.timeout_per_task = float(timeout_per_task)
         self.force_overwrite = bool(force_overwrite)
         self.include_front_adjusted = bool(include_front_adjusted)
@@ -3660,6 +3662,10 @@ class BaoStockImportThread(QThread):
         if login_result.error_code != '0':
             message = f"BaoStock 登录失败，无法补充 000300.SH: {login_result.error_msg}"
             results['benchmark_unresolved'] = list(plan.unresolved_dates)
+            if is_blacklist_error(login_result.error_code, login_result.error_msg):
+                results['blacklisted'] = True
+                message = BLACKLIST_MESSAGE
+            results['benchmark_error'] = message
             self.status.emit(f"警告：{message}")
             return
 
@@ -3789,6 +3795,16 @@ class BaoStockImportThread(QThread):
                 pass
 
     def run(self):
+        busy = acquire_session("行情下载")
+        if busy:
+            self.error.emit(busy)
+            return
+        try:
+            self._run_download()
+        finally:
+            release_session("行情下载")
+
+    def _run_download(self):
         results = {
             'success': 0,
             'failed': 0,
@@ -3820,6 +3836,9 @@ class BaoStockImportThread(QThread):
             except Exception as e:
                 results['benchmark_error'] = str(e)
                 self.status.emit(f"检查/补充 000300.SH 基准时出错: {e}")
+
+            if results.get('blacklisted'):
+                self._is_running = False  # 已被限制访问，不再继续请求
 
             completed_tasks = 0
 
@@ -4089,7 +4108,9 @@ class BaoStockImportThread(QThread):
                 if short_lock_enabled and hasattr(self.manager, 'disable_short_lock_write'):
                     self.manager.disable_short_lock_write()
                     short_lock_enabled = False
-                if not self._is_running:
+                if results.get('blacklisted'):
+                    pass
+                elif not self._is_running:
                     results["cancelled"] = True
                     self.status.emit("BaoStock 增量扫描已停止，未提交行情请求")
                 else:
@@ -4100,7 +4121,7 @@ class BaoStockImportThread(QThread):
                 self.finished.emit(results)
                 return
 
-            self.status.emit(f"使用 {self.num_workers} 个进程并行下载 BaoStock 数据...")
+            self.status.emit(f"开始下载 BaoStock 数据...")
 
             try:
                 from .baostock_import_worker import (
@@ -4119,7 +4140,6 @@ class BaoStockImportThread(QThread):
                 return
 
             importer = MultiProcessBaoStockImporter(
-                num_workers=self.num_workers,
                 timeout_per_task=self.timeout_per_task,
                 max_task_retries=2,
                 retry_backoff=(2.0, 5.0),
@@ -4213,6 +4233,11 @@ class BaoStockImportThread(QThread):
                             f"连接或登录异常，{event.get('delay', 0):g}秒后进行"
                             f"第{event.get('attempt')}次重试"
                         )
+                    elif event.get("type") == "fatal" and is_blacklist_error(event.get("msg")):
+                        results['blacklisted'] = True
+                        self._is_running = False
+                        self.status.emit(BLACKLIST_MESSAGE)
+                        break
                     elif event.get("type") == "fatal":
                         self.status.emit(str(event.get("msg") or "BaoStock工作进程异常"))
                 if not self._is_running:
@@ -4503,7 +4528,9 @@ class BaoStockImportThread(QThread):
             if short_lock_enabled and hasattr(self.manager, 'disable_short_lock_write'):
                 self.manager.disable_short_lock_write()
             short_lock_enabled = False
-            results['cancelled'] = not self._is_running and not limit_reached
+            results['cancelled'] = (
+                not self._is_running and not limit_reached and not results.get('blacklisted')
+            )
             results['limit_reached'] = bool(limit_reached)
             self.finished.emit(results)
         except Exception as e:
@@ -4562,7 +4589,6 @@ class BaoStockIndicatorImportThread(QThread):
         end_date: str,
         indicators: List[str],
         request_tracker=None,
-        num_workers: int = 1,
         timeout_per_task: float = 60.0,
         force_refresh: bool = False,
     ):
@@ -4575,7 +4601,7 @@ class BaoStockIndicatorImportThread(QThread):
         self.fetch_indicators = list(self.ALL_INDICATORS)
         self._is_running = True
         self.request_tracker = request_tracker
-        self.num_workers = max(1, int(num_workers))
+        self.num_workers = 1  # BaoStock 不支持并发访问，多开连接会被封 IP
         self.timeout_per_task = max(5.0, float(timeout_per_task))
         self.force_refresh = bool(force_refresh)
         self._mp_importer = None
@@ -4709,6 +4735,16 @@ class BaoStockIndicatorImportThread(QThread):
         return merged
 
     def run(self):
+        busy = acquire_session("指标下载")
+        if busy:
+            self.error.emit(busy)
+            return
+        try:
+            self._run_download()
+        finally:
+            release_session("指标下载")
+
+    def _run_download(self):
         results = {
             'success': 0,
             'failed': 0,
@@ -4776,7 +4812,6 @@ class BaoStockIndicatorImportThread(QThread):
                 return
 
             importer = MultiProcessBaoStockImporter(
-                num_workers=min(self.num_workers, total_tasks),
                 timeout_per_task=self.timeout_per_task,
                 max_task_retries=2,
                 retry_backoff=(2.0, 5.0),
@@ -4835,6 +4870,11 @@ class BaoStockIndicatorImportThread(QThread):
                             f"↻ {event.get('stock_code')} 网络或登录异常，"
                             f"{event.get('delay', 0):g}秒后进行第{event.get('attempt')}次重试"
                         )
+                    elif event_type == 'fatal' and is_blacklist_error(event.get('msg')):
+                        results['blacklisted'] = True
+                        self._is_running = False
+                        self.status.emit(BLACKLIST_MESSAGE)
+                        break
                     elif event_type == 'fatal':
                         self.status.emit(str(event.get('msg') or 'BaoStock工作进程异常'))
                 if not self._is_running:
@@ -4920,7 +4960,9 @@ class BaoStockIndicatorImportThread(QThread):
                     )
             processed = results['success'] + results['failed'] + results['empty']
             results['unprocessed'] = max(0, total_tasks - processed)
-            results['cancelled'] = not self._is_running and not limit_reached
+            results['cancelled'] = (
+                not self._is_running and not limit_reached and not results.get('blacklisted')
+            )
             results['limit_reached'] = limit_reached
             self.finished.emit(results)
         except Exception as e:
@@ -5383,14 +5425,6 @@ class BaoStockImportDialog(QDialog):
         self.stop_btn.clicked.connect(self.stop_import)
         btn_layout.addWidget(self.stop_btn)
 
-        btn_layout.addWidget(QLabel("下载进程数:"))
-        self.baostock_workers_spin = QSpinBox()
-        self.baostock_workers_spin.setRange(1, 4)
-        self.baostock_workers_spin.setValue(1)
-        self.baostock_workers_spin.setToolTip("BaoStock 并行下载进程数，默认 1 个最稳定，最多 4 个。2 个更快；再多服务器容易限流、断开连接，请求次数也消耗更快。")
-        self.baostock_workers_spin.setFixedWidth(60)
-        btn_layout.addWidget(self.baostock_workers_spin)
-
         btn_layout.addStretch()
         self.close_btn = QPushButton("关闭")
         self.close_btn.clicked.connect(self.close)
@@ -5818,19 +5852,11 @@ class BaoStockImportDialog(QDialog):
                 return
 
             self._refresh_request_usage_label()
-            num_workers = 1
-            try:
-                if hasattr(self, "baostock_workers_spin") and self.baostock_workers_spin:
-                    num_workers = int(self.baostock_workers_spin.value())
-            except Exception:
-                num_workers = 1
-
             self.import_thread = BaoStockImportThread(
                 self.manager,
                 stocks,
                 periods_config,
                 self._request_tracker,
-                num_workers=num_workers,
                 timeout_per_task=120.0,
                 force_overwrite=self.force_overwrite_check.isChecked(),
                 include_front_adjusted=include_front_adjusted,
@@ -6004,10 +6030,17 @@ class BaoStockImportDialog(QDialog):
         if not cancelled:
             self.progress_bar.setValue(100)
         self.import_eta_label.setText("预计剩余：--" if cancelled else "预计剩余：00:00:00")
-        self.log("导入已安全停止" if cancelled else "导入完成")
+        blacklisted = bool(results.get('blacklisted'))
+        self.log("导入已安全停止" if cancelled or blacklisted else "导入完成")
         self._refresh_parent_after_changes(results)
         if self._close_after_stop:
             self._schedule_close_when_idle()
+            return
+        if blacklisted:
+            QMessageBox.warning(
+                self, "BaoStock 暂时不能下载",
+                f"{BLACKLIST_MESSAGE}\n\n本次已保存 {results.get('total_records', 0)} 条记录。",
+            )
             return
         if cancelled:
             title = "导入已停止"
@@ -6075,10 +6108,14 @@ class BaoStockImportDialog(QDialog):
         if not cancelled:
             self.indicator_progress_bar.setValue(100)
         self.indicator_eta_label.setText("预计剩余：--" if cancelled else "预计剩余：00:00:00")
-        self.indicator_log("下载已安全停止" if cancelled else "下载完成")
+        blacklisted = bool(results.get('blacklisted'))
+        self.indicator_log("下载已安全停止" if cancelled or blacklisted else "下载完成")
         self._refresh_parent_after_changes(results)
         if self._close_after_stop:
             self._schedule_close_when_idle()
+            return
+        if blacklisted:
+            QMessageBox.warning(self, "BaoStock 暂时不能下载", BLACKLIST_MESSAGE)
             return
         title = (
             "下载已停止" if cancelled

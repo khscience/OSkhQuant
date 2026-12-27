@@ -15,7 +15,7 @@ from duckdb_storage import baostock_import_worker as W  # noqa: E402
 
 
 def _importer():
-    imp = W.MultiProcessBaoStockImporter(num_workers=1, max_task_retries=2, retry_backoff=[1.0])
+    imp = W.MultiProcessBaoStockImporter(max_task_retries=2, retry_backoff=[1.0])
     payload = {"task_id": 1, "stock_code": "600000.SH", "period": "1d", "task_kind": "kline", "attempt": 0}
     imp._task_meta[1] = {"payload": payload, "attempt": 0, "stage": "running", "pid": 4321}
     return imp

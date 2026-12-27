@@ -65,7 +65,7 @@ def test_baostock_thread_skips_index_minutes(monkeypatch):
 
     thread = viewer.BaoStockImportThread(
         SimpleNamespace(close_metadata_connection=lambda: None), ["000300.SH"],
-        {"5m": {"start": "20250102", "end": "20250103"}}, None, num_workers=1,
+        {"5m": {"start": "20250102", "end": "20250103"}}, None,
     )
     monkeypatch.setattr(thread, "_ensure_benchmark_incremental", lambda *args: None)
     done, messages = [], []

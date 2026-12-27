@@ -19,7 +19,7 @@ class _FakeProcess:
 
 
 def _importer(tasks, workers):
-    imp = worker.MultiProcessBaoStockImporter(num_workers=1, timeout_per_task=120.0, max_task_retries=2)
+    imp = worker.MultiProcessBaoStockImporter(timeout_per_task=120.0, max_task_retries=2)
     imp._is_running = True
     imp.workers = list(workers)
     now = time.monotonic()

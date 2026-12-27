@@ -8,6 +8,7 @@ BaoStock 多进程下载工作模块
 - Windows 使用 spawn 方式创建进程
 
 注意：
+- BaoStock 不支持并发访问，只能用 1 个下载进程（见 baostock_guard.py）
 - 软件对 BaoStock 设置每日3万次保护上限。请求计数与限流在主线程中控制（见 viewer.py 的 BaoStockRequestTracker）
 """
 
@@ -24,8 +25,10 @@ import time
 import traceback
 
 try:
+    from .baostock_guard import is_blacklist_error
     from .worker_common import _effective_task_timeout, _is_transient_data_source_error
 except ImportError:
+    from baostock_guard import is_blacklist_error
     from worker_common import _effective_task_timeout, _is_transient_data_source_error
 
 
@@ -51,7 +54,7 @@ def _fetch_kline_once(bs, stock: str, period: str, start_date: str, end_date: st
     )
 
     if rs.error_code != "0":
-        raise RuntimeError(rs.error_msg or rs.error_code)
+        raise RuntimeError(f"{rs.error_msg}（{rs.error_code}）" if rs.error_msg else rs.error_code)
 
     data_list = []
     while (rs.error_code == "0") & rs.next():
@@ -128,7 +131,7 @@ def _fetch_indicators_once(
         adjustflag="3",
     )
     if rs.error_code != "0":
-        raise RuntimeError(rs.error_msg or rs.error_code)
+        raise RuntimeError(f"{rs.error_msg}（{rs.error_code}）" if rs.error_msg else rs.error_code)
 
     rows = []
     while (rs.error_code == "0") & rs.next():
@@ -384,7 +387,9 @@ def _baostock_download_worker(task_queue: Queue, result_queue: Queue, progress_q
 
         lg = _login_with_backoff(bs, progress_queue)
         if lg.error_code != "0":
-            progress_queue.put({"type": "fatal", "msg": f"BaoStock登录失败: {lg.error_msg}"})
+            progress_queue.put({
+                "type": "fatal", "msg": f"BaoStock登录失败: {lg.error_msg}（{lg.error_code}）",
+            })
             return
 
         progress_queue.put({"type": "status", "msg": "BaoStock 工作进程已启动"})
@@ -467,6 +472,8 @@ def _baostock_download_worker(task_queue: Queue, result_queue: Queue, progress_q
                                     else:
                                         merged = _merge_adjusted(merged, adjusted_raw, suffix)
                                 except Exception as exc:
+                                    if is_blacklist_error(exc):
+                                        raise
                                     adjustment_errors.append(f"{label}: {exc}")
                             merged = merged.drop_duplicates(subset=["time"], keep="last").sort_values("time")
                             df_out = merged
@@ -550,6 +557,10 @@ def _baostock_download_worker(task_queue: Queue, result_queue: Queue, progress_q
                             "task_kind": task_kind,
                         }
                     )
+                    # 被列入黑名单：立刻停下整批，不再逐只请求
+                    if is_blacklist_error(e):
+                        progress_queue.put({"type": "fatal", "msg": str(e)})
+                        break
                     # 网络类错误：本进程自己重登后继续取任务（重试任务可能还由本进程执行）。
                     # 重登失败就退出，主进程会补一个新进程（新进程启动时登录）。
                     if _is_transient_data_source_error(str(e)):
@@ -581,10 +592,10 @@ def _baostock_download_worker(task_queue: Queue, result_queue: Queue, progress_q
 
 class MultiProcessBaoStockImporter:
     """
-    BaoStock 多进程下载器（主进程调度 + 子进程下载）
+    BaoStock 下载器（主进程调度 + 一个子进程下载）
 
     使用方式：
-        importer = MultiProcessBaoStockImporter(num_workers=1)
+        importer = MultiProcessBaoStockImporter()
         importer.start()
         importer.add_task(stock_code, bs_code, period, start, end)
         while not importer.is_done(): ...
@@ -593,12 +604,11 @@ class MultiProcessBaoStockImporter:
 
     def __init__(
         self,
-        num_workers: int = 1,
         timeout_per_task: float = 120.0,
         max_task_retries: int = 0,
         retry_backoff: Optional[List[float]] = None,
     ):
-        self.num_workers = int(max(1, num_workers))
+        self.num_workers = 1  # BaoStock 不支持并发访问，只用一个下载进程
         self.timeout_per_task = float(timeout_per_task)
         self.max_task_retries = max(0, int(max_task_retries))
         self.retry_backoff = tuple(float(v) for v in (retry_backoff or (2.0, 5.0, 10.0)))

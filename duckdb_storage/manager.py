@@ -1293,8 +1293,8 @@ class DuckDBManager:
             result = self._metadata_conn.execute(sql, params).fetchall()
             return [r[0] for r in result]
 
-    def get_stock_info(self, stock_code: str) -> dict:
-        """获取股票信息"""
+    def get_stock_info(self, stock_code: str) -> Optional[dict]:
+        """获取股票信息；没有这只股票返回 {}，读不了元数据库返回 None 并记日志。"""
         try:
             with self._metadata_lock:
                 if self._metadata_conn is None:
@@ -1305,9 +1305,10 @@ class DuckDBManager:
 
             if len(result) > 0:
                 return result.iloc[0].to_dict()
-        except:
-            pass
-        return {}
+            return {}
+        except Exception as exc:
+            logging.warning(f"读取 {stock_code} 的股票信息失败（{self._metadata_path()}）: {exc}")
+            return None
 
     def delete_stock_metadata(self, stock_code: str):
         """删除股票的元数据记录
