@@ -92,3 +92,55 @@ def test_framework_warns_once_without_flag(capsys):
     assert [fw._is_st_on_bar(c) for c in (CODE, CODE, "600000.SH")] == [None, None, None]
     assert len(calls) == 2
     assert capsys.readouterr().out.count("不带 isST") == 1
+
+
+def test_framework_warns_when_only_some_days_have_flag(capsys):
+    """老数据没有 isST、新下载的有：缺的那天也要提示，不能静默按普通股票算。"""
+    fw, _ = _framework(pd.DataFrame({"20200424": {CODE: 0.0}}))
+    fw._current_bar_dt = datetime.datetime(2020, 4, 24)
+    assert fw._is_st_on_bar(CODE) is False
+    assert "isST" not in capsys.readouterr().out
+    fw._current_bar_dt = datetime.datetime(2020, 4, 28)
+    assert fw._is_st_on_bar(CODE) is None
+    out = capsys.readouterr().out
+    assert "20200428" in out and "指标下载" in out
+
+
+def test_baostock_daily_download_brings_st_flag(tmp_path):
+    """日线请求要带 isST，并能写进新行、补到缺字段的旧行。"""
+    from duckdb_storage import baostock_import_worker as worker
+    from duckdb_storage.manager import DuckDBManager
+
+    asked = {}
+
+    class _Result:
+        error_code, error_msg = "0", ""
+
+        def __init__(self, fields):
+            self.fields = fields.split(",")
+            values = {"date": "2020-04-28", "code": "sh.600179", "open": "10", "high": "10.5", "low": "10",
+                      "close": "10.5", "preclose": "10", "volume": "1000", "amount": "10500", "isST": "1"}
+            self.rows = [[values[f] for f in self.fields]]
+
+        def next(self):
+            return bool(self.rows)
+
+        def get_row_data(self):
+            return self.rows.pop()
+
+    class _Bs:
+        @staticmethod
+        def query_history_k_data_plus(stock, fields, **kwargs):
+            asked["fields"] = fields
+            return _Result(fields)
+
+    df = worker._prepare_base_df(worker._fetch_kline_once(_Bs, "sh.600179", "1d", "2020-04-28", "2020-04-28", "3"))
+    assert "isST" in asked["fields"].split(",") and df["isST"].tolist() == [1]
+    manager = DuckDBManager(data_root=str(tmp_path), read_only=False)
+    try:
+        manager.save_kline_data(df.drop(columns="isST"), "600179.SH", "1d", "none", skip_metadata=True, merge_missing=True)
+        manager.save_kline_data(df, "600179.SH", "1d", "none", skip_metadata=True, merge_missing=True)
+        rows = manager.get_stock_db("600179.SH").conn.execute('SELECT "isST", close FROM kline_1d').fetchall()
+        assert rows == [(1.0, 10.5)]
+    finally:
+        manager.close_all()

@@ -2988,14 +2988,16 @@ class KhQuantFramework:
             except Exception as exc:
                 logging.debug(f"{code} 读取日线 isST 失败: {exc}")
             cache[code] = series
-            if not series:
-                _match_warn_once(
-                    self,
-                    "st_flag_missing",
-                    f"{code} 等股票的日线数据不带 isST（是否 ST）字段，无法按日期识别 ST，"
-                    f"这些股票的涨跌停按普通股票计算（仅提示一次）",
-                )
-        return cache[code].get(date8)
+        flag = cache[code].get(date8)
+        if flag is None:
+            _match_warn_once(
+                self,
+                "st_flag_missing",
+                f"{code} 在 {date8} 的本地日线不带 isST（是否 ST）字段，无法按日期识别 ST，"
+                f"这样的日子涨跌停按普通股票计算。如果回测里有 ST 股票，可在“数据管理 → BaoStock导入 → 指标下载”补上"
+                f"（仅提示一次）",
+            )
+        return flag
 
     def _check_volume_limit(self, signal: dict, market_data: dict) -> tuple:
         """成交量限制校验

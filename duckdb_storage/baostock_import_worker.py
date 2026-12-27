@@ -37,7 +37,8 @@ def _fetch_kline_once(bs, stock: str, period: str, start_date: str, end_date: st
     import pandas as pd
 
     if period == "1d":
-        fields = "date,code,open,high,low,close,preclose,volume,amount"
+        # isST 随日线一起取，不多发请求；回测按它判断 ST 涨跌停
+        fields = "date,code,open,high,low,close,preclose,volume,amount,isST"
         frequency = "d"
     else:
         # 当前 UI 仅支持 5m；保持与 viewer.py 一致
@@ -100,11 +101,11 @@ def _prepare_base_df(df):
         df["preClose"] = df["preclose"]
 
     # 转数值列
-    for col in ["open", "high", "low", "close", "preClose", "volume", "amount"]:
+    for col in ["open", "high", "low", "close", "preClose", "volume", "amount", "isST"]:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    keep_cols = ["time", "open", "high", "low", "close", "preClose", "volume", "amount"]
+    keep_cols = ["time", "open", "high", "low", "close", "preClose", "volume", "amount", "isST"]
     df = df[[c for c in keep_cols if c in df.columns]]
     df = df.sort_values("time")
     from duckdb_storage.units import normalize_kline_units
