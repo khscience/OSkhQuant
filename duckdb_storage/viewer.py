@@ -41,6 +41,7 @@ from duckdb_storage.import_dialog_common import arrow_stylesheet
 from duckdb_storage.lock_retry import is_duckdb_lock_error, parse_duckdb_lock_error
 from duckdb_storage.lock_diagnostics import inspect_process_identity
 from duckdb_storage.lock_diagnostics_dialog import DatabaseOccupancyDialog
+from duckdb_storage.tdx_common import is_index
 import duckdb
 import pandas as pd
 import numpy as np
@@ -3232,10 +3233,12 @@ def fit_dialog_height_to_content(dialog, tab_widget=None, max_height=1200):
 
 
 def _baostock_unsupported_code(stock_code: str) -> bool:
-    """BaoStock 只提供 A 股股票和指数，场内基金（ETF / LOF 等）和可转债都返回空。"""
+    """BaoStock 只提供沪深两市的股票和指数，北交所证券、场内基金（ETF / LOF 等）和可转债都取不到。"""
     if is_listed_fund_code(stock_code):
         return True
     code, market = split_security_code(stock_code)
+    if market == "BJ":
+        return True
     return (market == "SH" and code.startswith("11")) or (market == "SZ" and code.startswith("12"))
 
 
@@ -3831,6 +3834,11 @@ class BaoStockImportThread(QThread):
                 for stock_code in self.stocks:
                     if not self._is_running:
                         break
+                    if period != '1d' and is_index(stock_code):
+                        # BaoStock 没有指数分钟线，照样请求只会返回空，再被报成“无数据 / 待核验”
+                        self.status.emit(f"{stock_code} {period}：BaoStock 不提供指数分钟线，跳过")
+                        results['unsupported'] = int(results.get('unsupported', 0) or 0) + 1
+                        continue
                     key = (stock_code, period)
                     first_task_index = len(tasks)
                     raw_plan = None
@@ -4085,7 +4093,10 @@ class BaoStockImportThread(QThread):
                     results["cancelled"] = True
                     self.status.emit("BaoStock 增量扫描已停止，未提交行情请求")
                 else:
-                    self.status.emit("所选 BaoStock 行情均已是最新，无需发起行情请求")
+                    self.status.emit(
+                        "没有需要下载的 BaoStock 行情（指数分钟线不提供，已跳过）" if results.get('unsupported')
+                        else "所选 BaoStock 行情均已是最新，无需发起行情请求"
+                    )
                 self.finished.emit(results)
                 return
 
@@ -5763,20 +5774,20 @@ class BaoStockImportDialog(QDialog):
                 self.start_btn.setEnabled(True)
                 self.stop_btn.setEnabled(False)
                 return
-            # BaoStock 只提供 A 股股票和指数：ETF / LOF 等场内基金和可转债的请求都返回空，
+            # BaoStock 只提供沪深两市的股票和指数：北交所证券、ETF / LOF 等场内基金和可转债都取不到，
             # 先跳过，免得白白消耗请求次数
             skipped = [code for code in stocks if _baostock_unsupported_code(code)]
             if skipped:
                 stocks = [code for code in stocks if not _baostock_unsupported_code(code)]
                 preview = "、".join(skipped[:5]) + ("等" if len(skipped) > 5 else "")
                 self.log(
-                    f"BaoStock 不提供 ETF、LOF 等场内基金和可转债行情，已跳过 {len(skipped)} 个：{preview}。"
+                    f"BaoStock 不提供北交所证券、ETF 和 LOF 等场内基金、可转债行情，已跳过 {len(skipped)} 个：{preview}。"
                     "这类标的请用「Tushare导入」下载（基金需要 fund_daily 权限）。"
                 )
                 if not stocks:
                     QMessageBox.information(
                         self, "提示",
-                        "所选标的都是场内基金（ETF / LOF 等）或可转债，BaoStock 不提供这类行情。\n"
+                        "所选标的都是北交所证券、场内基金（ETF / LOF 等）或可转债，BaoStock 不提供这类行情。\n"
                         "请改用「Tushare导入」下载。",
                     )
                     self.start_btn.setEnabled(True)
@@ -6021,6 +6032,8 @@ class BaoStockImportDialog(QDialog):
             f"无数据区间: {results.get('empty', 0)}\n"
             f"处理记录数: {results.get('total_records', 0)}"
         )
+        if results.get('unsupported'):
+            summary += f"\n跳过: {results['unsupported']}（BaoStock 不提供指数分钟线）"
         if unresolved_count:
             summary += (
                 f"\n待核验交易日: {unresolved_count}"

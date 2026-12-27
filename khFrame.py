@@ -874,6 +874,7 @@ from khTrade import (  # noqa: E402  撮合规则公共函数，与交易管理�
     match_warn_once as _match_warn_once,
     _date8 as _match_date8,
     limit_rate_for as _match_limit_rate_for,
+    resolve_is_st as _match_resolve_is_st,
 )
 from security_type_utils import is_listed_fund_code as _match_is_fund  # noqa: E402
 from security_type_utils import is_convertible_bond_code as _match_is_bond  # noqa: E402
@@ -1359,7 +1360,8 @@ class PendingOrderManager:
 
     def _get_limit_rate(self, code: str, market_data: dict = None) -> float:
         """涨跌幅：与交易管理器共用 khTrade.limit_rate_for（创业板按成交日期区分 10%/20%）。"""
-        return _match_limit_rate_for(code, market_data, getattr(self, "_limit_trade_date", None))
+        return _match_limit_rate_for(code, market_data, getattr(self, "_limit_trade_date", None),
+                                     is_st=_match_resolve_is_st(getattr(self, "st_resolver", None), code))
 
     def _check_price_limit_for_pending(self, order: dict, market_data: dict) -> bool:
         """检查挂单是否受涨跌停限制
@@ -2105,6 +2107,8 @@ class KhQuantFramework:
         self.trade_mgr = KhTradeManager(self.config, self)
         # 分钟回测、复权回测的涨跌停昨收取上一交易日日线收盘价（不复权日线、逐笔返回 None，照旧用行情自带的昨收）
         self.trade_mgr.pre_close_resolver = self._adjusted_pre_close
+        # 按日期识别 ST（主板 ST 涨跌幅 5%，2026-07-06 起 10%）
+        self.trade_mgr.st_resolver = self._is_st_on_bar
         
         # 清除可能存在的历史数据缓存，确保每次运行都是干净的状态
         if hasattr(self, 'historical_data_ref'):
@@ -2142,6 +2146,7 @@ class KhQuantFramework:
         # 初始化挂单管理器（始终创建）
         self.pending_order_mgr = PendingOrderManager(self._match_config)
         self.pending_order_mgr.pre_close_resolver = self._match_pre_close_for_limits
+        self.pending_order_mgr.st_resolver = self._is_st_on_bar
         self.pending_order_mgr.bar_pre_close_used = self._bar_pre_close_used
 
         # 预初始化 record_results 用到的缓存字典，避免每次调用做 hasattr 守卫检查
@@ -2953,6 +2958,44 @@ class KhQuantFramework:
             )
         cache[key] = value
         return value
+
+    def _is_st_on_bar(self, code):
+        """当前 bar 所在交易日该股票是否为 ST（读本地日线的 isST，BaoStock 来源带此字段）。
+
+        每只股票整段回测区间只查一次。当日无记录或日线不带该字段返回 None，由调用方退回行情自带的
+        isST/股票名称，仍判断不了则按非 ST 处理。
+        """
+        bar_dt = getattr(self, "_current_bar_dt", None)
+        if isinstance(bar_dt, datetime.datetime):
+            date8 = bar_dt.strftime("%Y%m%d")
+        else:
+            date8 = _match_date8(getattr(getattr(self, "trade_mgr", None), "current_backtest_date", None))
+        if len(date8) != 8:
+            return None
+        # 只有沪深主板股票的涨跌幅受 ST 影响（科创板/创业板/北交所/基金不看 ST）
+        six = str(code or "").split(".")[0]
+        if _match_is_fund(code) or not six.startswith(("600", "601", "603", "605", "000", "001", "002", "003")):
+            return None
+        cache = self.__dict__.setdefault("_st_flag_cache", {})
+        if code not in cache:
+            series = {}
+            try:
+                bt = self.config.config_dict.get("backtest", {}) or {}
+                start = min(_match_date8(bt.get("start_time")) or date8, date8)
+                end = max(_match_date8(bt.get("end_time")) or date8, date8)
+                flags = self._read_local_daily(code, ["isST"], "none", start, end).get("isST", {})
+                series = {day: val >= 0.5 for day, val in flags.items()}
+            except Exception as exc:
+                logging.debug(f"{code} 读取日线 isST 失败: {exc}")
+            cache[code] = series
+            if not series:
+                _match_warn_once(
+                    self,
+                    "st_flag_missing",
+                    f"{code} 等股票的日线数据不带 isST（是否 ST）字段，无法按日期识别 ST，"
+                    f"这些股票的涨跌停按普通股票计算（仅提示一次）",
+                )
+        return cache[code].get(date8)
 
     def _check_volume_limit(self, signal: dict, market_data: dict) -> tuple:
         """成交量限制校验

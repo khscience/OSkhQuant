@@ -50,12 +50,30 @@ def test_installer_reads_v21_real_uninstall_key():
     ("510300.SH", True), ("513050.SH", True), ("159915.SZ", True), ("161725.SZ", True),
     ("113050.SH", True), ("110059.SH", True), ("123107.SZ", True), ("127056.SZ", True),
     ("600000.SH", False), ("000001.SZ", False), ("300750.SZ", False), ("688981.SH", False),
-    ("000300.SH", False), ("399006.SZ", False), ("830799.BJ", False),
+    ("000300.SH", False), ("399006.SZ", False), ("830799.BJ", True),
 ])
 def test_baostock_skips_funds_and_convertible_bonds(code, unsupported):
     from duckdb_storage.viewer import _baostock_unsupported_code
 
     assert _baostock_unsupported_code(code) is unsupported
+
+
+def test_baostock_thread_skips_index_minutes(monkeypatch):
+    from types import SimpleNamespace
+
+    from duckdb_storage import viewer
+
+    thread = viewer.BaoStockImportThread(
+        SimpleNamespace(close_metadata_connection=lambda: None), ["000300.SH"],
+        {"5m": {"start": "20250102", "end": "20250103"}}, None, num_workers=1,
+    )
+    monkeypatch.setattr(thread, "_ensure_benchmark_incremental", lambda *args: None)
+    done, messages = [], []
+    thread.finished.connect(done.append)
+    thread.status.connect(messages.append)
+    thread.run()
+    assert done[0]["unsupported"] == 1 and done[0]["planned_ranges"] == 0
+    assert any("不提供指数分钟线" in text for text in messages)
 
 
 def test_main_releases_windows_while_qapplication_alive():

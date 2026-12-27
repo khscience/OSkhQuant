@@ -73,36 +73,84 @@ def calc_price_limits(pre_close: float, limit_rate: float, decimals: int = 2) ->
 
 # 创业板注册制改革首日：此前创业板涨跌幅为 10%，此后 20%
 CHINEXT_20PCT_START = "20200824"
+# 沪深主板风险警示股票（ST/*ST）涨跌幅由 5% 调整为 10% 的实施日
+MAIN_ST_10PCT_START = "20260706"
 
 
 def _date8(trade_date) -> str:
     return str(trade_date or "").replace("-", "").replace("/", "")[:8]
 
 
-def limit_rate_for(code: str, market_data=None, trade_date=None) -> float:
+def _flag_is_st(value):
+    """把行情/日线里的 isST 字段解析成 True/False；缺失、NaN、无法解析返回 None。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    if f != f:  # NaN
+        return None
+    return f >= 0.5
+
+
+def market_data_is_st(market_data):
+    """从当根行情判断是否 ST：优先 isST 字段（BaoStock 日线带），其次股票名称；判断不了返回 None。"""
+    if not market_data:
+        return None
+    get = getattr(market_data, "get", None)
+    if not callable(get):
+        return None
+    flag = _flag_is_st(get("isST", None))
+    if flag is not None:
+        return flag
+    stock_name = get("stockName", get("stock_name", "")) or ""
+    if stock_name and "ST" in str(stock_name).upper():
+        return True
+    return None
+
+
+def limit_rate_for(code: str, market_data=None, trade_date=None, is_st=None) -> float:
     """按板块（及成交日期）给出涨跌幅；即时撮合与挂单撮合共用。
 
-    科创板 20%；创业板 2020-08-24 起 20%、此前 10%；北交所 30%；名称含 ST 的 5%；其余 10%。
+    科创板 20%；创业板 2020-08-24 起 20%、此前 10%；北交所 30%；
+    沪深主板风险警示股（ST/*ST）2026-07-06 前 5%、此后 10%；其余 10%。
+    is_st：调用方从日线 isST 查到的当日状态（True/False），None 时退回当根行情的 isST/股票名称。
     trade_date 缺省时按当前规则。
     """
     code = str(code or "")
     code_prefix = code[:3]
     code_suffix = code[-2:].upper() if len(code) >= 2 else ""
+    d = _date8(trade_date)
     if code_prefix in ("688", "689"):
         return 0.20
     if code_prefix in ("300", "301"):
-        d = str(trade_date or "").replace("-", "").replace("/", "")[:8]
         if len(d) == 8 and d < CHINEXT_20PCT_START:
             return 0.10
         return 0.20
     if code[:2] in ("43", "83", "87", "92") and code_suffix in ("BJ", "") or code_suffix == "BJ":
         return 0.30
-    if market_data:
-        get = getattr(market_data, "get", None)
-        stock_name = (get("stockName", get("stock_name", "")) if callable(get) else "") or ""
-        if stock_name and "ST" in str(stock_name).upper():
-            return 0.05
+    if is_listed_fund_code(code):
+        return 0.10
+    st = is_st if is_st is not None else market_data_is_st(market_data)
+    if st:
+        if len(d) == 8 and d >= MAIN_ST_10PCT_START:
+            return 0.10
+        return 0.05
     return 0.10
+
+
+def resolve_is_st(resolver, code):
+    """调用框架注入的 ST 查询；未注入或出错返回 None（退回行情自带信息）。"""
+    if not callable(resolver):
+        return None
+    try:
+        return resolver(code)
+    except Exception as exc:  # 查询失败不影响撮合，按未知处理
+        logging.debug(f"{code} 查询 ST 状态失败: {exc}")
+        return None
 
 
 def bar_consistent_with_limits(market_data, limit_up: float, limit_down: float) -> bool:
@@ -310,8 +358,10 @@ class KhTradeManager:
         Returns:
             涨跌停幅度（如0.10表示10%）
         """
-        # 规则收敛到 limit_rate_for，创业板按成交日期区分 10%/20%
-        return limit_rate_for(code, market_data, getattr(self, "current_backtest_date", None))
+        # 规则收敛到 limit_rate_for，创业板按成交日期区分 10%/20%；
+        # ST 状态优先用框架按日期查到的日线 isST，查不到再看当根行情的 isST/股票名称
+        return limit_rate_for(code, market_data, getattr(self, "current_backtest_date", None),
+                              is_st=resolve_is_st(getattr(self, "st_resolver", None), code))
 
     def resolve_pre_close(self, code: str, market_data) -> float:
         """涨跌停计算用的昨收价，0 表示取不到（跳过涨跌停校验）。
